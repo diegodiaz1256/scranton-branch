@@ -2445,7 +2445,7 @@ async function buildAndWriteFleetSnapshot(): Promise<void> {
     const hiveRoot = hive.root();
     if (hiveRoot) void costTotals.refresh(join(hiveRoot, 'cost-ledger.jsonl'));
     const live = Object.entries(reg.agents).filter(([, a]) => !a.archived);
-    const backlogs = await Promise.all(live.map(([id]) => hive.inboxBacklogAsync(id)));
+    const backlogs = await Promise.all(live.map(([id]) => hive.inboxStatsAsync(id)));
     const agents = live
       .map(([id, a], i) => {
         const spans = snap.spans[id] ?? [];
@@ -2469,7 +2469,9 @@ async function buildAndWriteFleetSnapshot(): Promise<void> {
           isGod: !!a.isGod,
           breaker: breaker.levelFor(id),
           ...fu,
-          inboxBacklog: backlogs[i],
+          inboxBacklog: backlogs[i].count,
+          // When the oldest unread message arrived (ISO), null when none.
+          inboxUnreadSince: backlogs[i].oldestMs === null ? null : new Date(backlogs[i].oldestMs as number).toISOString(),
           onHold: !!a.onHold
         };
       });

@@ -83,6 +83,37 @@ test('the roster line carries the whole floor and its state', async (t) => {
   assert.ok(line.length < 1200, `too long for a 3-agent floor: ${line.length} chars`);
 });
 
+test('an inbox backlog says how long its oldest message has waited, without changing the signature', async (t) => {
+  const { hive } = await floor(t);
+  const { rosterSignature } = loadTs('src/shared/tokenDiet.ts');
+  const write = (secAgo) => hive.writeFleetSnapshot({
+    ts: Date.now(),
+    agents: [{ id: 'jim-1', name: 'Jim', role: 'agent', breaker: 'ok', lastActiveSecAgo: 5, inboxBacklog: 7,
+      inboxUnreadSince: new Date(Date.now() - secAgo * 1000).toISOString() }]
+  });
+  write(2 * 3600);
+  const first = hive.rosterContext();
+  assert.match(first, /inbox 7, oldest 2h ago/);
+  write(3 * 3600);
+  const later = hive.rosterContext();
+  assert.match(later, /inbox 7, oldest 3h ago/);
+  assert.equal(rosterSignature(first), rosterSignature(later), 'the age alone is no news');
+});
+
+test('inboxStatsAsync counts the inbox and reports when its oldest file arrived', async (t) => {
+  const { hive, home } = await floor(t);
+  assert.deepEqual(await hive.inboxStatsAsync('jim-1'), { count: 0, oldestMs: null });
+  hive.send({ to: 'jim-1', act: 'inform', subject: 'a' }, 'god-1');
+  hive.send({ to: 'jim-1', act: 'inform', subject: 'b' }, 'god-1');
+  const inbox = path.join(home, 'hive', 'agents', 'jim-1', 'inbox');
+  const [first] = fs.readdirSync(inbox).filter((f) => f.endsWith('.json')).sort();
+  const old = new Date('2026-01-01T00:00:00Z');
+  fs.utimesSync(path.join(inbox, first), old, old);
+  const stats = await hive.inboxStatsAsync('jim-1');
+  assert.equal(stats.count, 2);
+  assert.equal(stats.oldestMs, old.getTime());
+});
+
 test('each agent line carries its live context-window occupancy (ctx NN%)', async (t) => {
   const { hive, fire } = await floor(t);
   snapshot(hive);

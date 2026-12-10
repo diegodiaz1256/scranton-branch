@@ -16,6 +16,7 @@ export function rosterSignature(roster: string): string {
   return roster
     .replace(/snapshot [^\]]*\]/g, 'snapshot]')
     .replace(/active \d+[smh] ago/g, 'active')
+    .replace(/oldest \d+[smh] ago/g, 'oldest')
     .replace(/no activity yet/g, 'active')
     .replace(/\d+k tok/g, '')
     .replace(/\$\d+(?:\.\d+)?/g, '')

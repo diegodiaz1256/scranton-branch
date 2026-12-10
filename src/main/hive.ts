@@ -3698,6 +3698,17 @@ export class HiveManager {
   async inboxBacklogAsync(id: string): Promise<number> {
     try { return (await readdirAsync(join(this.agentDir(id), 'inbox'))).filter((f) => f.endsWith('.json')).length; } catch { return 0; }
   }
+  /** The undrained inbox count plus when the oldest of it arrived (its file
+   *  time, epoch ms; null when the inbox is empty). A high count alone does
+   *  not say whether the agent is behind or merely busy for a minute. */
+  async inboxStatsAsync(id: string): Promise<{ count: number; oldestMs: number | null }> {
+    const dir = join(this.agentDir(id), 'inbox');
+    let files: string[];
+    try { files = (await readdirAsync(dir)).filter((f) => f.endsWith('.json')); } catch { return { count: 0, oldestMs: null }; }
+    const times = await Promise.all(files.map((f) => statAsync(join(dir, f)).then((s) => s.mtimeMs, () => null)));
+    const known = times.filter((t): t is number => typeof t === 'number');
+    return { count: files.length, oldestMs: known.length ? Math.min(...known) : null };
+  }
   inboxBacklog(id: string): number {
     const dir = join(this.agentDir(id), 'inbox');
     if (!existsSync(dir)) return 0;
@@ -4396,7 +4407,7 @@ export class HiveManager {
         agents?: Array<{
           id: string; name?: string; role?: string; isGod?: boolean;
           breaker?: string; tokens?: number | null; usd?: number | null;
-          lastTool?: string | null; lastActiveSecAgo?: number | null; inboxBacklog?: number;
+          lastTool?: string | null; lastActiveSecAgo?: number | null; inboxBacklog?: number; inboxUnreadSince?: string | null;
           onHold?: boolean;
         }>;
       };
@@ -4426,7 +4437,12 @@ export class HiveManager {
         if (a.usd) bits.push(`$${a.usd.toFixed(2)}`);
         // null = its engine has reported no usage (yet), which is not "spent nothing".
         if (a.tokens === null && a.usd === null) bits.push('usage not reported');
-        if (a.inboxBacklog) bits.push(`inbox ${a.inboxBacklog}`);
+        if (a.inboxBacklog) {
+          // How long the oldest of it has waited: a count alone cannot tell an
+          // agent that is behind from one that got mail a minute ago.
+          const since = Date.parse(a.inboxUnreadSince ?? '');
+          bits.push(Number.isFinite(since) ? `inbox ${a.inboxBacklog}, oldest ${ago(Math.max(0, Math.round((Date.now() - since) / 1000)))}` : `inbox ${a.inboxBacklog}`);
+        }
         if (a.breaker && a.breaker !== 'ok' && a.breaker !== 'none') bits.push(`breaker ${a.breaker}`);
         if (a.isGod) bits.push('you');
         // First in the row after the role would be louder, but this reads in

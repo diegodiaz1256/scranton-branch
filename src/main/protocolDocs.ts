@@ -207,7 +207,8 @@ when it arrives.`
     who: 'orchestrator',
     when: 'who is doing what, live state, costs',
     body: `- \`fleet.json\` — refreshed continuously: each agent's tokens, cost, status, breaker level, last tool,
-  last-active time and inbox backlog. Your source of truth for the floor.
+  last-active time, inbox backlog and \`inboxUnreadSince\` (when its oldest unread message arrived).
+  Your source of truth for the floor.
 - \`registry.json\` — the roster; \`log.jsonl\` — the event feed. An archived entry with
   \`supersededBy\` is an old copy of a live agent with the same name: use that id. Mail to an archived
   id goes to its recorded successor (\`supersededBy\`, followed to a live agent) or else its one live
