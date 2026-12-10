@@ -51,6 +51,15 @@ function writeOutbox(outbox, filename, partial) {
   fs.writeFileSync(path.join(outbox, filename), JSON.stringify(partial), 'utf8');
 }
 
+/** Everything god received, read or not: relaying a bounce with in_reply_to
+ *  files that bounce under god's inbox/.done/ (answered mail is handled). */
+function godMail(hive) {
+  const done = path.join(hive.root(), 'agents', 'god-1', 'inbox', '.done');
+  const filed = fs.readdirSync(done).filter((f) => f.endsWith('.json'))
+    .map((f) => JSON.parse(fs.readFileSync(path.join(done, f), 'utf8')));
+  return [...filed, ...hive.inbox('god-1')].sort((a, b) => (a.id < b.id ? -1 : 1));
+}
+
 const dropEntries = (hive, reason) =>
   hive.logTail(5000).filter((e) => e.kind === 'drop' && e.reason === reason);
 
@@ -71,7 +80,7 @@ test('a god↔hookless-worker relay loop is bounded and hops climbs to the cap',
   const hopsSeen = [];
   for (let i = 1; i <= RELAYS; i++) {
     hive.routeOnce();
-    const bounces = hive.inbox('god-1').filter((m) => m.subject.startsWith('[undeliverable'));
+    const bounces = godMail(hive).filter((m) => m.subject.startsWith('[undeliverable'));
     const bounce = bounces[bounces.length - 1] ?? null;
     if (bounces.length < i) break; // post-fix: the fuse dropped the relay — loop is bounded
     hopsSeen.push(bounce.hops);
@@ -87,7 +96,7 @@ test('a god↔hookless-worker relay loop is bounded and hops climbs to the cap',
   }
   hive.routeOnce();
 
-  const bounces = hive.inbox('god-1').filter((m) => m.subject.startsWith('[undeliverable — "hopless-1"'));
+  const bounces = godMail(hive).filter((m) => m.subject.startsWith('[undeliverable — "hopless-1"'));
 
   assert.ok(
     hopsSeen.length > 0 && hopsSeen[0] === 1,
