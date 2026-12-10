@@ -228,12 +228,17 @@ export class WslBridge {
    *  False: a bridge that died is left down (a `wsl --shutdown` must not
    *  start the distro again for nobody). */
   keepAlive: () => boolean = () => true;
-  /** Told once per outage when hookAlertAfter hook calls in a row got no
-   *  answer from the office (the agents' hooks then refuse unchecked calls). */
-  onHooksDown?: (misses: number) => void;
+  /** Told when, within hookWindowMs, at least hookAlertAfter connections to
+   *  the hook server got no answer and they outnumber the answered ones (the
+   *  agents' hooks then refuse unchecked calls); at most once per
+   *  hookAlertCooldownMs. Counts connection attempts: a hook retries one
+   *  tool call several times. */
+  onHooksDown?: (misses: number, windowMs: number) => void;
   hookAlertAfter = 12;
-  private hookMisses = 0;
-  private hookAlerted = false;
+  hookWindowMs = 30_000;
+  hookAlertCooldownMs = 10 * 60_000;
+  private hookEvents: Array<{ at: number; ok: boolean }> = [];
+  private lastHookAlertAt = 0;
 
   constructor(
     readonly distro: string,
@@ -445,28 +450,25 @@ export class WslBridge {
       {
         data: (d) => this.send({ t: 'd', c, b: d.toString('base64') }),
         close: () => { if (this.socks.delete(c)) this.send({ t: 'x', c }); },
-        ...(name === 'hooks' ? { failed: () => this.hookMissed(), answered: () => this.hookAnswered() } : {})
+        ...(name === 'hooks' ? { failed: () => this.hookEvent(false), answered: () => this.hookEvent(true) } : {})
       }
     );
     this.socks.set(c, s);
   }
 
-  /** A hook call from WSL the office did not answer (no connection after the
-   *  retries, or closed with nothing said). Past hookAlertAfter in a row the
-   *  agents there are refusing unsandboxed shell calls: tell the human, once
-   *  per outage. */
-  private hookMissed(): void {
-    this.hookMisses++;
-    if (this.hookMisses < this.hookAlertAfter || this.hookAlerted) return;
-    this.hookAlerted = true;
-    this.log(`[wsl-bridge ${this.distro}] the office is not answering WSL hooks (${this.hookMisses} calls in a row)`);
-    try { this.onHooksDown?.(this.hookMisses); } catch { /* best-effort */ }
-  }
-
-  private hookAnswered(): void {
-    if (this.hookAlerted) this.log(`[wsl-bridge ${this.distro}] the office answers WSL hooks again`);
-    this.hookMisses = 0;
-    this.hookAlerted = false;
+  /** A hook connection from WSL answered by the office, or not (no
+   *  connection after the retries, or closed with nothing said). */
+  private hookEvent(ok: boolean): void {
+    const now = Date.now();
+    this.hookEvents.push({ at: now, ok });
+    while (this.hookEvents.length && now - this.hookEvents[0].at > this.hookWindowMs) this.hookEvents.shift();
+    if (ok) return;
+    const misses = this.hookEvents.filter((e) => !e.ok).length;
+    if (misses < this.hookAlertAfter || misses <= this.hookEvents.length - misses) return;
+    if (this.lastHookAlertAt && now - this.lastHookAlertAt < this.hookAlertCooldownMs) return;
+    this.lastHookAlertAt = now;
+    this.log(`[wsl-bridge ${this.distro}] the office is not answering WSL hooks (${misses} unanswered in ${Math.round(this.hookWindowMs / 1000)}s)`);
+    try { this.onHooksDown?.(misses, this.hookWindowMs); } catch { /* best-effort */ }
   }
 
   stop(): void {

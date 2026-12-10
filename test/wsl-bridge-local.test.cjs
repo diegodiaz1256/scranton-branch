@@ -120,7 +120,7 @@ test('a bridge that dies is left down when nothing needs it, or after stop()', a
   assert.equal(spawned.length, first + 1, 'stop() is final');
 });
 
-test('hook calls the office leaves unanswered are counted; past the limit the human is told once', async (t) => {
+async function hookBridge(t) {
   const mute = net.createServer((s) => { s.on('error', () => {}); s.on('data', () => s.end()); });
   await new Promise((r) => mute.listen(0, '127.0.0.1', r));
   t.after(() => mute.close());
@@ -131,18 +131,43 @@ test('hook calls the office leaves unanswered are counted; past the limit the hu
   bridge.onHooksDown = (n) => alerts.push(n);
   t.after(() => bridge.stop());
   const port = await bridge.ensure({ name: 'hooks', port: 0, target: { port: mute.address().port } });
+  const to = (target) => bridge.ensure({ name: 'hooks', port: 0, target: { port: target === 'ok' ? ok : mute.address().port } });
+  const settle = () => new Promise((r) => setTimeout(r, 100));
+  return { bridge, port, alerts, to, settle };
+}
+
+test('unanswered hook connections past the limit tell the human, then a cooldown holds', async (t) => {
+  const { port, alerts, settle } = await hookBridge(t);
   for (let i = 0; i < 2; i++) assert.equal(await say(port), '');
+  await settle();
   assert.deepEqual(alerts, []);
-  for (let i = 0; i < 3; i++) await say(port);
-  await new Promise((r) => setTimeout(r, 100));
-  assert.deepEqual(alerts, [3], 'once per outage');
-  // The office answers again: the count starts over.
-  await bridge.ensure({ name: 'hooks', port: 0, target: { port: ok } });
-  assert.equal(await say(port), '{}');
-  await bridge.ensure({ name: 'hooks', port: 0, target: { port: mute.address().port } });
-  for (let i = 0; i < 3; i++) await say(port);
-  await new Promise((r) => setTimeout(r, 100));
-  assert.deepEqual(alerts, [3, 3]);
+  for (let i = 0; i < 4; i++) await say(port);
+  await settle();
+  assert.deepEqual(alerts, [3], 'one notice; the cooldown holds the rest');
+});
+
+test('no notice while answers keep up with the misses', async (t) => {
+  const { port, alerts, to, settle } = await hookBridge(t);
+  for (let i = 0; i < 3; i++) {
+    await to('ok'); assert.equal(await say(port), '{}');
+    await to('mute'); await say(port);
+  }
+  await settle();
+  assert.deepEqual(alerts, [], '3 misses, 3 answers: the office is answering');
+});
+
+test('misses outside the window are forgotten; after the cooldown it tells again', async (t) => {
+  const { bridge, port, alerts, settle } = await hookBridge(t);
+  bridge.hookWindowMs = 300;
+  bridge.hookAlertCooldownMs = 0;
+  for (let i = 0; i < 2; i++) await say(port);
+  await new Promise((r) => setTimeout(r, 400));
+  await say(port);
+  await settle();
+  assert.deepEqual(alerts, [], 'the first two fell out of the window');
+  for (let i = 0; i < 2; i++) await say(port);
+  await settle();
+  assert.equal(alerts.length >= 1, true);
 });
 
 test('the Linux half falls back to any port when the one it had is taken', async (t) => {
