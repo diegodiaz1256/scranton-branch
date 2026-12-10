@@ -201,7 +201,8 @@ when it arrives.`
   last-active time and inbox backlog. Your source of truth for the floor.
 - \`registry.json\` — the roster; \`log.jsonl\` — the event feed. An archived entry with
   \`supersededBy\` is an old copy of a live agent with the same name: use that id. Mail to an archived
-  id goes to its one live namesake (you are told the live id), or is filed and you are told who is around.
+  id goes to its recorded successor (\`supersededBy\`, followed to a live agent) or else its one live
+  namesake (you are told the live id); otherwise it is filed and you are told who replaced it and who is around.
 - One agent in depth: its \`agents/<id>/memory.md\` and \`inbox/\`, or send it a \`query\`.
 
 \`claude agents\` does NOT list the office's agents: they are started by the app, not by you.

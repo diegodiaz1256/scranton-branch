@@ -74,7 +74,7 @@ import { HOOK_OFFLINE_JS } from '../shared/hookOffline';
 import { MD_LISTS_MCP } from './listsMcp';
 import { bothEnv } from '../shared/envName';
 import { withToolAliases } from './agentBinAliases';
-import { liveNamesakes, similarLive, supersededArchived } from './namesakes';
+import { similarLive, successorOf, supersededArchived } from './namesakes';
 
 /** The subset of HarnessConfig the hive consumes for the default-MCP merge.
  *  Kept as a local shape so hive.ts never imports the foundation-owned config
@@ -3083,8 +3083,10 @@ export class HiveManager {
       if (t !== godId && reg.agents[t]?.archived) {
         const sender = reg.agents[msg.from];
         const tell = !!sender && !sender.archived;
-        const live = liveNamesakes(reg.agents, t);
-        const heir = live.length === 1 && live[0] !== msg.from ? live[0] : undefined;
+        // The recorded successor (supersededBy, followed to a live agent) first,
+        // then a single live namesake.
+        const successor = successorOf(reg.agents, t);
+        const heir = successor.live && successor.live !== msg.from ? successor.live : undefined;
         if (heir) {
           this.appendLog({ kind: 'archived-recipient', from: msg.from, to: t, id: msg.id, act: msg.act, reroutedTo: heir });
           if (tell) {
@@ -3106,6 +3108,9 @@ export class HiveManager {
           this.appendLog({ kind: 'archived-recipient', from: msg.from, to: t, id: msg.id, act: msg.act });
           if (tell) {
             const similar = similarLive(reg.agents, t).filter((k) => k !== msg.from);
+            const heirName = successor.replacedBy
+              ? `"${successor.replacedBy}"${reg.agents[successor.replacedBy]?.archived ? ' (archived too)' : ''}`
+              : '';
             const who = similar.length
               ? `Live agents with a similar name: ${similar.map((k) => `${k} "${reg.agents[k]?.name ?? k}"`).join(', ')}. `
               : 'No live agent has a similar name. ';
@@ -3116,9 +3121,10 @@ export class HiveManager {
               conversation: msg.conversation,
               hops: msg.hops + 1,
               requires_reply: false,
-              subject: `[no one is there to answer — "${t}" is archived] ${msg.subject}`,
+              subject: `[no one is there to answer — "${t}" is archived${heirName ? `, replaced by ${heirName}` : ''}] ${msg.subject}`,
               body: `Your ${msg.act} to ${t} was filed in its inbox, but ${t} has no live terminal (archived), `
                 + `so it will only be read if ${t} is restored or re-hired under the same id. `
+                + (heirName ? `It was replaced by ${heirName}. ` : '')
                 + who
                 + 'If this matters, send it to an agent on the live roster or hire one.'
             }, 'system'));
