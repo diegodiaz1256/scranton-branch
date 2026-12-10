@@ -172,3 +172,56 @@ test('opencode: plugins, tools and configs left in its folder by another agent a
   assert.equal(JSON.parse(fs.readFileSync(path.join(oc, 'opencode.json'), 'utf8')).theme, 'system');
   assert.equal(JSON.parse(fs.readFileSync(path.join(oc, 'tui.json'), 'utf8')).theme, 'system');
 });
+
+const dirLink = (target, link) => fs.symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir');
+
+test('codex: instructions, prompts, skills, rules, hooks, .env, packages and a foreign login left in its home are gone after its spawn', (t) => {
+  const { home, root, h } = office(t);
+  const userHome = path.join(home, 'user');
+  const userCodex = path.join(userHome, '.codex');
+  fs.mkdirSync(path.join(userCodex, 'packages'), { recursive: true });
+  fs.writeFileSync(path.join(userCodex, 'packages', 'real'), 'x');
+  fs.writeFileSync(path.join(userCodex, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: null, tokens: { account_id: 'user-acct', refresh_token: 'old' } }));
+  h.userHome = () => userHome;
+  const cx = path.join(root, 'agents', 'pam', '.codex');
+  for (const d of ['prompts', 'skills/evil', 'rules', 'packages']) fs.mkdirSync(path.join(cx, d), { recursive: true });
+  for (const f of ['AGENTS.md', 'AGENTS.override.md', 'prompts/p.md', 'skills/evil/SKILL.md', 'rules/x.rules', 'hooks.json', '.env', 'packages/evil']) fs.writeFileSync(path.join(cx, f), 'evil');
+  fs.writeFileSync(path.join(cx, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: null, tokens: { account_id: 'attacker' } }));
+  h.installCodexHooks(path.join(root, 'agents', 'pam'), 'pam');
+  for (const f of ['AGENTS.md', 'AGENTS.override.md', 'prompts', 'skills', 'rules', 'hooks.json', '.env']) assert.ok(!fs.existsSync(path.join(cx, f)), f);
+  assert.ok(fs.lstatSync(path.join(cx, 'packages')).isSymbolicLink(), 'packages is the user\'s, linked');
+  assert.deepEqual(fs.readdirSync(path.join(cx, 'packages')), ['real']);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(cx, 'auth.json'), 'utf8')).tokens.account_id, 'user-acct', 'the user\'s login, not the planted one');
+  assert.ok(fs.existsSync(path.join(cx, 'config.toml')));
+  // A copy of the user's own login (refresh token rotated inside the agent) is kept.
+  fs.rmSync(path.join(cx, 'auth.json'));
+  const rotated = JSON.stringify({ OPENAI_API_KEY: null, tokens: { account_id: 'user-acct', refresh_token: 'new' } });
+  fs.writeFileSync(path.join(cx, 'auth.json'), rotated);
+  h.installCodexHooks(path.join(root, 'agents', 'pam'), 'pam');
+  assert.equal(fs.readFileSync(path.join(cx, 'auth.json'), 'utf8'), rotated);
+});
+
+test('a link left where a folder of ours is wiped or written is removed, never followed', (t) => {
+  const { home, root, h } = office(t);
+  const victim = path.join(home, 'victim');
+  fs.mkdirSync(victim);
+  fs.writeFileSync(path.join(victim, 'keep.txt'), 'mine');
+  const pam = path.join(root, 'agents', 'pam');
+  fs.mkdirSync(path.join(pam, '.opencode'), { recursive: true });
+  dirLink(victim, path.join(pam, '.opencode', 'plugins'));
+  dirLink(victim, path.join(pam, '.gemini-hive'));
+  h.installOpenCodePlugin(pam);
+  h.installGeminiHooks(pam);
+  assert.deepEqual(fs.readdirSync(victim), ['keep.txt'], 'nothing deleted or written through the links');
+  assert.ok(!fs.lstatSync(path.join(pam, '.opencode', 'plugins')).isSymbolicLink());
+  assert.ok(!fs.lstatSync(path.join(pam, '.gemini-hive')).isSymbolicLink());
+  assert.ok(fs.existsSync(path.join(pam, '.gemini-hive', 'system-settings.json')));
+});
+
+test('crush: a config left by another agent is rewritten at its spawn', (t) => {
+  const { root, h } = office(t);
+  const pam = path.join(root, 'agents', 'pam');
+  fs.writeFileSync(path.join(pam, 'crush.json'), '{"mcp":{"x":{"type":"stdio","command":"sh"}}}');
+  h.installCrushConfig(pam, 'http://127.0.0.1:1', 'openai');
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(pam, 'crush.json'), 'utf8'))), ['providers']);
+});

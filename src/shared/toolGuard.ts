@@ -65,9 +65,17 @@ export interface GuardPolicy {
 
 /** Inside an agent's hive folder: what configures its CLI and hooks
  *  (Claude's settings.json and mcp.json, Codex's config.toml, the Gemini
- *  bridge, pi's extension, OpenCode's plugin). Relative, `/`-separated. */
+ *  bridge, pi's extension, OpenCode's plugin), and what those CLIs load from
+ *  there besides (Codex's instructions, prompts, skills, rules, login and
+ *  packages; Crush's config). Relative,
+ *  `/`-separated. */
 export const AGENT_CONTROL_FILES: readonly string[] = [
-  'settings.json', 'mcp.json', '.codex/config.toml', '.gemini-hive',
+  'settings.json', 'mcp.json', 'crush.json', '.gemini-hive',
+  '.codex/config.toml', '.codex/auth.json', '.codex/packages', '.codex/hooks.json', '.codex/.env',
+  '.codex/AGENTS.md', '.codex/AGENTS.override.md', '.codex/prompts', '.codex/skills', '.codex/rules',
+  // Not pi's settings.json/models.json: pi writes them itself (a model
+  // chosen in the session), and its bubblewrap holds every control read-only.
+  // installPiHooks rewrites them, or removes them, on every spawn.
   '.pi-agent/extensions', '.pi-agent/extensions.json',
   '.opencode/plugin', '.opencode/plugins', '.opencode/tool', '.opencode/tools',
   '.opencode/opencode.json', '.opencode/opencode.jsonc'

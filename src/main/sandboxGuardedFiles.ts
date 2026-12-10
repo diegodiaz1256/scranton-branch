@@ -19,7 +19,7 @@
  * the ones seen failing in the field (the hive root's .mcp.json was the first,
  * hive.ts ensureHive). Add a name here when a log shows another one.
  */
-import { mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 export interface GuardedFile {
@@ -57,4 +57,46 @@ export function ensureGuardedFiles(dir: string, files: readonly GuardedFile[]): 
     } catch { /* next spawn */ }
   }
   return written;
+}
+
+/**
+ * What Codex reads from its home (CODEX_HOME) that the office never writes
+ * there: instructions (AGENTS.md, AGENTS.override.md), custom prompts, skills,
+ * exec-policy rules, a hooks file and a .env. An agent's CODEX_HOME sits in
+ * the hive, which every agent's shell may write, so these are removed on every
+ * spawn: whatever is there came from someone else. Codex puts its own system
+ * skills back into skills/ when it starts. The office's config.toml is
+ * rewritten every spawn; auth.json and packages/ are checked separately.
+ * The list follows Codex's documentation; the repo has not verified each name
+ * against a live Codex.
+ */
+export const CODEX_HOME_FOREIGN: readonly string[] = ['AGENTS.md', 'AGENTS.override.md', 'prompts', 'skills', 'rules', 'hooks.json', '.env'];
+
+/**
+ * Remove `p` without ever following a link: a link (a Windows junction
+ * included) is unlinked, never emptied. Someone else's files could have put a
+ * link where a folder of ours is wiped, pointing at the user's own folder.
+ */
+export function removeNoFollow(p: string): void {
+  let st: ReturnType<typeof lstatSync>;
+  try { st = lstatSync(p); } catch { return; }
+  if (st.isSymbolicLink()) {
+    try { unlinkSync(p); } catch { rmdirSync(p); }
+    return;
+  }
+  rmSync(p, { recursive: true, force: true });
+}
+
+/** A folder of the office's own inside an agent's folder: a link left in its
+ *  place is removed first, so nothing written into it lands elsewhere. */
+export function ownFolder(p: string): void {
+  try { if (lstatSync(p).isSymbolicLink()) removeNoFollow(p); } catch { /* missing */ }
+  mkdirSync(p, { recursive: true });
+}
+
+/** Write a file of the office's own: whatever was at `p` (a symlink or a hard
+ *  link to someone's file included) is removed first, never written through. */
+export function writeOwnFile(p: string, content: string): void {
+  removeNoFollow(p);
+  writeFileSync(p, content, 'utf8');
 }
