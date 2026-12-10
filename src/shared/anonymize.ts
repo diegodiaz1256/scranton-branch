@@ -83,7 +83,9 @@ export type ApiFlavor = 'anthropic' | 'openai-chat' | 'openai-responses';
 /** Which API a proxied request path speaks, or null when it is not a model call. */
 export function apiForPath(path: string): ApiFlavor | null {
   const p = path.split('?')[0];
-  if (/\/messages$/.test(p) && !/count_tokens/.test(p)) return 'anthropic';
+  // count_tokens carries the same body as /messages: it must be anonymized too
+  // (and the count then matches the anonymized request that is sent).
+  if (/\/messages(?:\/count_tokens)?$/.test(p)) return 'anthropic';
   if (/\/chat\/completions$/.test(p)) return 'openai-chat';
   if (/\/responses$/.test(p)) return 'openai-responses';
   return null;
@@ -109,6 +111,10 @@ export interface PseudonymMapJSON {
 
 const CASE_INSENSITIVE = (f: Family): boolean => f === 'email' || f === 'host' || f.startsWith('term:');
 
+/** Own-property lookup: a category such as 'constructor' must not hit Object.prototype. */
+const codenameFor = (cat: string): [string, string] | undefined =>
+  Object.prototype.hasOwnProperty.call(CODENAME, cat) ? CODENAME[cat as keyof typeof CODENAME] : undefined;
+
 const IP_POOLS = ['192.0.2', '198.51.100', '203.0.113'];
 
 function makePlaceholder(family: Family, n: number): string {
@@ -122,7 +128,7 @@ function makePlaceholder(family: Family, n: number): string {
     }
     default: {
       if (family.startsWith('term:')) {
-        const [word, letter] = CODENAME[family.slice('term:'.length) as keyof typeof CODENAME] ?? CODENAME.other;
+        const [word, letter] = codenameFor(family.slice('term:'.length)) ?? CODENAME.other;
         return `${word} ${letter}${n}`;
       }
       return `[${family.slice('token:'.length)}_${n}]`;
@@ -137,7 +143,7 @@ function makePlaceholder(family: Family, n: number): string {
 export class PseudonymMap {
   private byKey = new Map<string, Entry>();
   private byPlaceholder = new Map<string, Entry>();
-  private counters: Record<string, number> = {};
+  private counters: Record<string, number> = Object.create(null);
   /** Bumped on every new entry (restorers cache their matchers on it). */
   version = 0;
 
@@ -219,15 +225,21 @@ const IPV4 = /(?<![\w.-])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:\/\d{1,2})
 const BEARER = /\b(?:Bearer|Basic) ([A-Za-z0-9._~+/=-]{8,})/g;
 const URL_CREDS = /:\/\/[^/\s:@]+:([^/\s@]+)@/g;
 
-/** Our own placeholders (and documentation ranges) are never re-detected. */
+/** Our own email/host placeholders (reserved .invalid TLD) are never re-detected. */
 const isOwnEmail = (s: string): boolean => /@example\.invalid$/i.test(s);
 const isOwnHost = (s: string): boolean => /(?:^|\.)example\.invalid$/i.test(s);
 function ipSkipped(a: number, b: number, c: number, d: number): boolean {
   if ([a, b, c, d].some((o) => o > 255)) return true;
   if (a === 127 || a === 0 || (a === 255 && b === 255 && c === 255 && d === 255)) return true;
-  if ((a === 192 && b === 0 && c === 2) || (a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113)) return true;
   return false;
 }
+/** In the documentation ranges the IP placeholders are drawn from. A real one
+ *  in the input is still mapped (to itself when that placeholder is free), so
+ *  it can never share a placeholder with another real IP. */
+const isDocIp = (a: number, b: number, c: number): boolean =>
+  (a === 192 && b === 0 && c === 2) || (a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113);
+/** Text right before a 4-part version number ("version 1.2.3.4", "ver. 1.0.0.1"). */
+const VERSION_BEFORE = /\b(?:v|ver|version)\.?\s*[:=]?\s*$/i;
 
 const PRIO: Record<AnonCategory, number> = { knownSecret: 0, secret: 1, email: 2, domain: 3, ipv4: 4, ticket: 5, term: 6 };
 
@@ -291,7 +303,7 @@ export class Anonymizer {
         .map((s) => (isDomain ? cleanDomain(s) : s.trim()))
         .filter((s) => s.length >= 2);
       if (!spellings.length) continue;
-      const cat = isDomain ? 'domain' : (t.category && t.category in CODENAME ? t.category : 'other');
+      const cat = isDomain ? 'domain' : (t.category && codenameFor(t.category) ? t.category : 'other');
       const as = typeof t.as === 'string' && t.as.trim() ? t.as.trim() : undefined;
       const entry: DictEntry = { canonical: spellings[0], family: isDomain ? 'host' : (`term:${cat}` as Family), as };
       const table = isDomain ? this.domainByAlias : this.termByAlias;
@@ -301,7 +313,9 @@ export class Anonymizer {
     const alt = (m: Map<string, DictEntry>): string => [...m.keys()].sort((a, b) => b.length - a.length).map(escapeRe).join('|');
     if (this.termByAlias.size) this.termRe = new RegExp(`${B}(?:${alt(this.termByAlias)})${E}`, 'giu');
     if (this.domainByAlias.size) {
-      this.domainRe = new RegExp(`(?<![\\w.@-])(${HOST_LABELS})(${alt(this.domainByAlias)})(?![\\w-]|\\.[a-z0-9])`, 'gi');
+      // '@' may precede the host: git@host:org/repo, ssh user@host (an email
+      // over the same text still wins on priority).
+      this.domainRe = new RegExp(`(?<![\\w.-])(${HOST_LABELS})(${alt(this.domainByAlias)})(?![\\w-]|\\.[a-z0-9])`, 'gi');
     }
     const prefixes = (opts.ticketPrefixes ?? []).map((p) => p.trim()).filter((p) => /^[A-Za-z][A-Za-z0-9_]*$/.test(p));
     if (prefixes.length) this.ticketRe = new RegExp(`(?<![\\w])(?:${prefixes.map(escapeRe).join('|')})-\\d+(?!\\w)`, 'g');
@@ -361,8 +375,9 @@ export class Anonymizer {
     if (this.on('ipv4')) {
       for (const m of text.matchAll(IPV4)) {
         if (ipSkipped(+m[1], +m[2], +m[3], +m[4])) continue;
+        if (VERSION_BEFORE.test(text.slice(Math.max(0, m.index! - 12), m.index!))) continue;
         const ip = `${m[1]}.${m[2]}.${m[3]}.${m[4]}`;
-        add(m.index!, m.index! + ip.length, 'ip', 'ipv4');
+        add(m.index!, m.index! + ip.length, 'ip', 'ipv4', undefined, isDocIp(+m[1], +m[2], +m[3]) ? ip : undefined);
       }
     }
     if (this.on('ticket') && this.ticketRe) {
@@ -408,16 +423,22 @@ export class Anonymizer {
     return v;
   }
 
-  /** A JSON-text string (tool arguments): parse, rewrite values, re-serialize.
-   *  Unchanged when nothing was found; raw text pass when it isn't JSON. */
+  /** A JSON-text string (tool arguments): rewrite string values in place, so
+   *  numbers (big integers, `1.0`), escapes and spacing keep their exact text.
+   *  Keys are untouched; raw text pass when it isn't JSON. */
   private pseudoJsonText(s: string): string {
     try {
-      const parsed = JSON.parse(s);
-      const next = this.deepPseudo(parsed);
-      return next === parsed ? s : JSON.stringify(next);
+      JSON.parse(s);
     } catch {
       return this.pseudonymizeText(s);
     }
+    // Valid JSON: every `"…"` token found left to right is a whole string literal.
+    return s.replace(/"(?:[^"\\]|\\[\s\S])*"(?=(\s*:)?)/g, (lit: string, key: string | undefined) => {
+      if (key) return lit;
+      const value = JSON.parse(lit) as string;
+      const next = this.pseudonymizeText(value);
+      return next === value ? lit : JSON.stringify(next);
+    });
   }
 
   /**
@@ -443,12 +464,16 @@ export class Anonymizer {
     const keys = [...lookup.keys()].sort((a, b) => b.length - a.length);
     const prefixes = new Set<string>();
     for (const k of keys) for (let i = 1; i <= k.length; i++) prefixes.add(k.slice(0, i));
+    // An IP placeholder is only a match once the char after a trailing '.' is
+    // known (192.0.2.1.5 is not one): hold back `placeholder.` too.
+    let maxLen = keys.length ? keys[0].length : 0;
+    for (const [k, e] of lookup) if (e.family === 'ip') { prefixes.add(`${k}.`); maxLen = Math.max(maxLen, k.length + 1); }
     this.matcher = {
       version: this.map.version,
       re: keys.length ? new RegExp(keys.map(escapeRe).join('|'), 'g') : null,
       lookup,
       prefixes,
-      maxLen: keys.length ? keys[0].length : 0
+      maxLen
     };
     return this.matcher;
   }
@@ -601,6 +626,9 @@ export class Anonymizer {
       if ('content' in it && (it.type === 'message' || it.type === undefined)) it.content = parts(it.content);
       if (it.type === 'function_call' && 'arguments' in it) it.arguments = jsonText(it.arguments);
       if (it.type === 'function_call_output' && 'output' in it) it.output = parts(it.output);
+      // Codex freeform tools (apply_patch…): `input` is raw text, not JSON.
+      if (it.type === 'custom_tool_call' && 'input' in it) it.input = txt(it.input);
+      if (it.type === 'custom_tool_call_output' && 'output' in it) it.output = parts(it.output);
     };
     if (dir === 'request') {
       if ('instructions' in b) b.instructions = txt(b.instructions);
@@ -813,12 +841,14 @@ export class SseRestorer {
 
     // ── OpenAI Responses ──
     if (type.startsWith('response.')) {
-      if ((type === 'response.output_text.delta' || type === 'response.function_call_arguments.delta') && typeof o.delta === 'string') {
+      if ((type === 'response.output_text.delta' || type === 'response.function_call_arguments.delta' || type === 'response.custom_tool_call_input.delta') && typeof o.delta === 'string') {
         const isText = type === 'response.output_text.delta';
-        const key = isText ? `r:${o.item_id}:${o.output_index}:${o.content_index}` : `f:${o.item_id}:${o.output_index}`;
+        const isCustom = type === 'response.custom_tool_call_input.delta';
+        const key = isText ? `r:${o.item_id}:${o.output_index}:${o.content_index}` : isCustom ? `ct:${o.item_id}:${o.output_index}` : `f:${o.item_id}:${o.output_index}`;
         const ids: Obj = {};
         for (const k of ['item_id', 'output_index', 'content_index']) if (k in o) ids[k] = o[k];
-        const s = this.stream(key, !isText, (held) => ({ event: eventName ? type : undefined, data: { type, ...ids, delta: held } }));
+        // Function arguments are JSON text (escaped); custom tool input is raw text.
+        const s = this.stream(key, !isText && !isCustom, (held) => ({ event: eventName ? type : undefined, data: { type, ...ids, delta: held } }));
         const before = o.delta;
         const out = s.r.push(before);
         if (out === before) return { before: '', changed: false };
@@ -833,6 +863,9 @@ export class SseRestorer {
       } else if (type === 'response.function_call_arguments.done') {
         flushed = this.flushStreams((k) => k === `f:${o.item_id}:${o.output_index}`);
         if (typeof o.arguments === 'string') o.arguments = this.anon.restoreText(o.arguments, { jsonEscaped: true });
+      } else if (type === 'response.custom_tool_call_input.done') {
+        flushed = this.flushStreams((k) => k === `ct:${o.item_id}:${o.output_index}`);
+        if (typeof o.input === 'string') o.input = this.anon.restoreText(o.input);
       } else if (type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed') {
         flushed = this.flushStreams(() => true);
       }
