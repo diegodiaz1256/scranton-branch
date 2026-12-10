@@ -395,6 +395,26 @@ export function validateHireManifest(raw: unknown): HireValidation {
   };
 }
 
+/** A new hive id for an agent hired under `name`: its slug plus a base-36 time. */
+export function hireAgentId(name: string, now: number = Date.now()): string {
+  return `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${now.toString(36)}`;
+}
+
+/** One id per hire under review. The Add-Agent form asks for an id on every
+ *  Spawn click; a click after a start that only timed out (still running in
+ *  main) used to mint a second id and hire the same agent twice. With the same
+ *  `key` (the reviewed manifest, or one constant for a hand-filled form) the
+ *  same id comes back, so a retry collides with the first start instead. A new
+ *  key mints a new id. */
+export function hireIdMemo(gen: (name: string) => string = (n) => hireAgentId(n)): (key: unknown, name: string) => string {
+  let last: { key: unknown; id: string } | undefined;
+  return (key, name) => {
+    if (last && last.key === key) return last.id;
+    last = { key, id: gen(name) };
+    return last.id;
+  };
+}
+
 /** Parse a `munderdifflin://hire?src=<https-url>` deep link. Returns the https
  *  manifest URL, or null if the link is not a well-formed hire link. */
 export function parseHireDeepLink(link: string): string | null {

@@ -668,6 +668,7 @@
     "errName": "El nombre es obligatorio",
     "errFolder": "Elige primero una carpeta",
     "errCommand": "El comando es obligatorio",
+    "stillStarting": "{{name}} todavía se está iniciando. Aparecerá en la oficina cuando esté listo, así que no hace falta contratarlo otra vez.",
     "hireProgress": "contratación {{current}} de {{total}}",
     "skipHire": "saltar contratación",
     "cv": {

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { useStore, type Agent, type QueuedMessage, type StationKind, type ToolKind } from '@/store/store';
+import { takePendingSpawn } from '@/store/pendingSpawns';
 import {
   buildSpawnCommand,
   ASSISTANT_MODEL,
@@ -1112,6 +1113,19 @@ export function useHive(config: HarnessConfig | null): void {
       if (!rec?.id) return;
       // addAgent is idempotent, but bail early if the renderer already carded it.
       if (useStore.getState().agents.some((a) => a.id === rec.id)) return;
+      // A hire from the Add-Agent form whose start outlived the spawn watchdog:
+      // the form kept the card it built, so use that one.
+      const stagedCard = takePendingSpawn(rec.id);
+      if (stagedCard) {
+        useStore.getState().addAgent({
+          ...stagedCard,
+          cwd: rec.cwd || stagedCard.cwd,
+          worktreePath: rec.worktreePath ?? stagedCard.worktreePath,
+          ptyId: rec.ptyId ?? stagedCard.ptyId,
+          recentTextTs: Date.now()
+        });
+        return;
+      }
       // An explicit character wins; otherwise infer it from the name, which is
       // what makes "spawn one called Meredith" land on the Meredith avatar with
       // nothing else asked for. The explicit field covers what inference cannot
@@ -1143,7 +1157,7 @@ export function useHive(config: HarnessConfig | null): void {
         action: 'starting up',
         progress: 0,
         currentStation: 'desk',
-        ptyId: rec.id,
+        ptyId: rec.ptyId ?? rec.id,
         command: rec.command,
         provider: rec.provider as Agent['provider'],
         isGod: false,

@@ -101,7 +101,9 @@ export interface TeamLogView {
 }
 /** A main-initiated agent's floor card (hive:agentSpawned / workers:cards). */
 export interface AgentSpawnCard {
-  id: string; name: string; provider?: string; cwd: string;
+  /** `ptyId` is the agent's terminal id when it differs from `id` (a human
+   *  hire adopted after its start outlived the spawn watchdog). */
+  id: string; ptyId?: string; name: string; provider?: string; cwd: string;
   command?: string; role?: string; worktreePath?: string;
   character?: string; accent?: string;
 }
@@ -756,7 +758,7 @@ const api = {
   // ─── PTY ─────────────────────────────────────────────────────────────────
   /** `cwd` in the result is the TILDE-EXPANDED absolute path main actually spawned
    *  into — the renderer stores that, not the raw `~/…` the user typed. */
-  spawnPty: (opts: SpawnPtyOptions): Promise<{ ok: boolean; error?: string; cwd?: string; worktreePath?: string; resumeNotFound?: boolean; resumed?: boolean; freshStart?: string; seedPrompt?: string; finishedTemp?: boolean }> =>
+  spawnPty: (opts: SpawnPtyOptions): Promise<{ ok: boolean; error?: string; cwd?: string; worktreePath?: string; resumeNotFound?: boolean; resumed?: boolean; freshStart?: string; seedPrompt?: string; finishedTemp?: boolean; pending?: boolean }> =>
     ipcRenderer.invoke('pty:spawn', opts),
   writePty: (id: string, data: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('pty:write', id, data),

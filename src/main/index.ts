@@ -4333,40 +4333,99 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
     hive.setTemp(tempId, null);
     temp = undefined;
   }
+  // The same terminal asked for twice: a start still in flight (the renderer
+  // gave up waiting on the watchdog below) or one already running. Running the
+  // core again would re-provision it; answer from what is there instead.
+  if (spawnsInFlight.has(opts.id)) {
+    return { ok: false, pending: true, error: 'it is still starting' };
+  }
+  if (ptyManager.list().some((p) => p.id === opts.id)) {
+    return { ok: false, error: `pty already exists for id ${opts.id}` };
+  }
   // A start that never finishes used to leave the UI waiting forever (the
-  // orchestrator never appeared, and nothing said why). Give up after 90 s
-  // with the step it was stuck on; the core keeps its own log of steps.
+  // orchestrator never appeared, and nothing said why). Stop waiting after 90 s
+  // with the step it is on, but the start itself keeps going: it has already
+  // written the registry and may yet open the terminal. So the answer is
+  // `pending`, not a failure (a failure invited a retry, which hired the same
+  // agent twice), and a start that finishes late is adopted below.
   let timer: NodeJS.Timeout | undefined;
-  const watchdog = new Promise<{ ok: false; error: string }>((resolve) => {
+  let timedOut = false;
+  const watchdog = new Promise<{ ok: false; error: string; pending: true }>((resolve) => {
     timer = setTimeout(() => {
+      timedOut = true;
       const at = spawnSteps.get(opts.id) ?? 'starting';
       console.error(`[spawn ${opts.id}] still not started after 90 s (at: ${at})`);
-      resolve({ ok: false, error: `it did not start within 90 s (stuck at: ${at})` });
+      resolve({ ok: false, pending: true, error: `it is still starting after 90 s (at: ${at})` });
     }, 90_000);
   });
   // A temp given another agent's access gets it again from that agent, as it
   // is NOW: never more than its parent, even if the human narrowed the parent
   // while the app was closed.
   if (tempId && temp?.accessFrom) applyTempAccess(temp.accessFrom, tempId);
+  spawnsInFlight.add(opts.id);
+  // One at a time (spawnGate.ts): a team coming up no longer freezes the app.
+  const core = spawnTurn(() => spawnAgentCore(opts, owner))
+    .catch((e: unknown) => ({ ok: false as const, error: String(e) }))
+    .then((res) => {
+      if (res.ok && tempId && temp && !liveWorkers.has(tempId)) {
+        // Tracked again: released on its done, reaped idle or over its cap, and
+        // archived at teardown, measured from the ORIGINAL hiring.
+        liveWorkers.set(tempId, {
+          workerId: tempId, reqId: temp.reqId, name: opts.hive?.name, objective: temp.objective, slack: temp.slack,
+          baseBranch: temp.baseBranch, spawnedAt: temp.spawnedAt, tokenCap: temp.tokenCap, ptyId: opts.id,
+          ...(temp.hiredBy === 'agent' && temp.parent ? { parent: temp.parent } : {})
+        });
+        console.log(`[worker] restored temp ${tempId} is tracked again (pty ${opts.id})`);
+      }
+      return res;
+    })
+    .finally(() => {
+      spawnsInFlight.delete(opts.id);
+      spawnStepsDone(opts.id);
+    });
   try {
-    // One at a time (spawnGate.ts): a team coming up no longer freezes the app.
-    const res = await Promise.race([spawnTurn(() => spawnAgentCore(opts, owner)), watchdog]);
-    if (res.ok && tempId && temp && !liveWorkers.has(tempId)) {
-      // Tracked again: released on its done, reaped idle or over its cap, and
-      // archived at teardown, measured from the ORIGINAL hiring.
-      liveWorkers.set(tempId, {
-        workerId: tempId, reqId: temp.reqId, name: opts.hive?.name, objective: temp.objective, slack: temp.slack,
-        baseBranch: temp.baseBranch, spawnedAt: temp.spawnedAt, tokenCap: temp.tokenCap, ptyId: opts.id,
-        ...(temp.hiredBy === 'agent' && temp.parent ? { parent: temp.parent } : {})
+    const res = await Promise.race([core, watchdog]);
+    if (timedOut && !res.ok) {
+      // The renderer stopped waiting. If the start does finish, hand it the
+      // card the same way a main-initiated spawn does, so the agent shows up
+      // (and in Manager) instead of running unseen until the next restart
+      // archives it.
+      void core.then((late) => {
+        if (!late.ok) {
+          console.error(`[spawn ${opts.id}] late start failed: ${late.error ?? 'unknown error'}`);
+          return;
+        }
+        console.log(`[spawn ${opts.id}] started after the watchdog; adopting it on the floor`);
+        if (!opts.hive) return;
+        const card: AgentSpawnCard = {
+          id: opts.hive.id,
+          ptyId: opts.id,
+          name: opts.hive.name,
+          provider: opts.provider ?? opts.hive.provider ?? 'claude',
+          cwd: late.cwd ?? opts.cwd,
+          command: opts.command,
+          role: opts.hive.role,
+          worktreePath: late.worktreePath
+        };
+        const wc = owner && !owner.isDestroyed() ? owner : liveWebContents();
+        try { wc?.send('hive:agentSpawned', card); } catch { /* window torn down */ }
       });
-      console.log(`[worker] restored temp ${tempId} is tracked again (pty ${opts.id})`);
     }
     return res;
   } finally {
     clearTimeout(timer);
-    spawnStepsDone(opts.id);
   }
 });
+
+/** pty ids whose start is still running (see the pty:spawn watchdog). */
+const spawnsInFlight = new Set<string>();
+/** The floor card main sends for an agent the renderer did not card itself
+ *  (mirrors AgentSpawnCard in the preload). `ptyId` defaults to `id`. */
+interface AgentSpawnCard {
+  id: string; ptyId?: string; name: string; provider?: string; cwd: string;
+  command?: string; role?: string; worktreePath?: string;
+  character?: string; accent?: string;
+}
 
 /** The step each agent start is on, for the watchdog and the log. */
 const spawnSteps = new Map<string, string>();
