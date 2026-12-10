@@ -45,10 +45,13 @@ function officeBudget(ms) {
 // the app (a busy Windows pipe, a bridge restarting) that gave no answer.
 function officeAsk(connect, sock, payload, waitMs, tries, cb) {
   var done = false, attempt = 0, timer = null, c = null, t0 = Date.now();
-  var line = JSON.stringify(payload) + '\n';
+  // A payload that cannot be serialized is contained where it is written
+  // (the connect callback's try), as before: line stays null here.
+  var line = null;
+  try { line = JSON.stringify(payload) + '\n'; } catch (e) {}
   // A frame over the hook server's cap is always refused (hooks.ts): asking
   // again would only resend it, so it gets no answer at once.
-  if ((typeof Buffer !== 'undefined' ? Buffer.byteLength(line, 'utf8') : line.length) - 1 > OFFICE_MAX_FRAME_BYTES) return cb(null);
+  if (line !== null && (typeof Buffer !== 'undefined' ? Buffer.byteLength(line, 'utf8') : line.length) - 1 > OFFICE_MAX_FRAME_BYTES) return cb(null);
   // Never leaves a connection open: a long-lived CLI (pi, OpenCode) asks on
   // every tool call.
   function finish(v) { if (done) return; done = true; if (timer && typeof clearTimeout === 'function') clearTimeout(timer); try { if (c) c.destroy(); } catch (e) {} cb(v); }
@@ -70,7 +73,7 @@ function officeAsk(connect, sock, payload, waitMs, tries, cb) {
     function next() { if (over || c !== me) return; over = true; retry(); }
     try {
       var s = String(sock);
-      me = c = connect(s.indexOf('tcp://') === 0 ? { host: '127.0.0.1', port: Number(s.slice(s.lastIndexOf(':') + 1)) } : s, function () { try { me.write(line); } catch (e) {} });
+      me = c = connect(s.indexOf('tcp://') === 0 ? { host: '127.0.0.1', port: Number(s.slice(s.lastIndexOf(':') + 1)) } : s, function () { try { me.write(line !== null ? line : JSON.stringify(payload) + '\n'); } catch (e) {} });
     } catch (e) { me = c = null; return retry(); }
     try { me.setEncoding('utf8'); } catch (e) {}
     me.on('data', function (d) { resp += d; });
