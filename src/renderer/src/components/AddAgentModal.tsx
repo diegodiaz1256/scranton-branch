@@ -493,14 +493,20 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
     // start that is: the agent appears on the floor once it is up. Not an
     // error, which would invite hiring it again.
     if (spawnRes.pending || (!spawnRes.ok && isPendingSpawn(id) && (spawnRes.error ?? '').includes('already exists'))) {
-      setBusy(false);
       setNotice(tr('addAgent.stillStarting', { name: name.trim() }));
       if (spawnRes.pending) {
         stagePendingSpawn(buildAgent(spawnRes), { undoTokenCap: !!hireMeta?.tokenCap });
+        // Same order as a finished hire: the cap is persisted and the latest
+        // config handed back to App BEFORE the batch advances, so the next
+        // review never writes from a stale config.
         if (hireMeta?.tokenCap) {
-          try { onConfigChange?.(await window.cth.setAgentTokenCap(id, hireMeta.tokenCap)); } catch { /* best-effort */ }
+          try {
+            const updated = await window.cth.setAgentTokenCap(id, hireMeta.tokenCap);
+            onConfigChange?.(updated);
+          } catch { /* best-effort */ }
         }
       }
+      setBusy(false);
       // This hire is decided: take it off the review queue (marks a
       // research/hires/ manifest reviewed). Left at the head, closing the modal
       // deferred it back to research/hires/, the next offer opened a new review
