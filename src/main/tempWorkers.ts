@@ -49,6 +49,24 @@ export function latestDone(agentDir: string, since: number): { at: number; text:
   return best;
 }
 
+/** What pty:spawn does with an agent the renderer starts again (Restore team,
+ *  a restart, Reopen) given its persisted temp hiring:
+ *   - 'none'    not a temp: a normal start.
+ *   - 'refuse'  a temp that is finished (its done, or released some other way:
+ *               archive request, reap, stop) stays archived. It used to come
+ *               back a second later under the same id with an empty context.
+ *   - 'regular' the same, but the human reopened it by hand: it comes back as a
+ *               regular agent (its hiring is dropped).
+ *   - 'restore' an unfinished temp: back under the worker controller.
+ *  `doneAt` is workerDoneAt for it (null when it never signaled done). */
+export function tempRevival(
+  temp: Pick<TempHiring, 'released'> | undefined, doneAt: number | null, reopen: boolean
+): 'none' | 'refuse' | 'regular' | 'restore' {
+  if (!temp) return 'none';
+  if (doneAt === null && !temp.released) return 'restore';
+  return reopen ? 'regular' : 'refuse';
+}
+
 /** Why `requester` may NOT archive agent `id` through archive-requests, or
  *  null when it may: only a temp it started itself. `requester` unset is the
  *  orchestrator (the hive's archive-requests/), which owns the temps it hired

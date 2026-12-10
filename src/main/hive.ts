@@ -266,6 +266,10 @@ export interface TempHiring {
   /** The agent whose access it was given (its parent, or the agent a trigger
    *  cloned): re-applied when the temp is restored, so it never runs with more. */
   accessFrom?: string;
+  /** Let go for good without a done of its own (archive request, idle or
+   *  token-cap reap, a manual stop) or with one. Like a done, it keeps the temp
+   *  from being started again unless the human reopens it (tempRevival). */
+  released?: boolean;
 }
 
 /** One entry of an agent's MCP config: a stdio server it runs itself, or a

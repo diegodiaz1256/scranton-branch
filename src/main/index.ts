@@ -184,7 +184,7 @@ import { appendWorkLog, terminalTail, workerExitNotice, workLogLine, type WorkLo
 import { WorkSwitchClearer } from './workSwitch';
 import { detectWorkSwitches } from '../shared/workSwitch';
 import { clearCommandForProvider } from '../shared/providerAutomation';
-import { latestDone, archiveRequestProblem, legacyTemps } from './tempWorkers';
+import { latestDone, archiveRequestProblem, legacyTemps, tempRevival } from './tempWorkers';
 import { agentTempProblem, changedAccess, cloneProblem, inheritedAccess, parseAnswerer, tempQuotaOf, tempsAtOnce, withoutAccess, type AccessConfig, type Answerer } from '../shared/agentTemps';
 import { FreezeMonitor, instrumentEvents, instrumentIpc, instrumentTimers, type FreezeEntry } from './freezeLog';
 import { bothEnv } from '../shared/envName';
@@ -4351,13 +4351,17 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
   const tempId = opts.hive?.id;
   let temp: TempHiring | undefined;
   try { temp = tempId && hive.enabled() ? hive.registry().agents[tempId]?.temp : undefined; } catch { temp = undefined; }
-  if (tempId && temp && workerDoneAt(tempId, temp.spawnedAt) !== null) {
-    if (!opts.reopen) {
-      settleRestart(opts.id, false);
-      hive.setArchived(tempId, true);
-      console.log(`[worker] not restoring ${tempId}: it already signaled done`);
-      return { ok: false, error: 'its job is done (a finished temp is archived, not restored)', finishedTemp: true };
-    }
+  // A temp let go without a done (archive request, idle/token reap, stop) is
+  // just as finished: it used to be started again a second later under the
+  // same id, with an empty context and nobody told.
+  const revival = tempId && temp ? tempRevival(temp, workerDoneAt(tempId, temp.spawnedAt), opts.reopen === true) : 'none';
+  if (tempId && revival === 'refuse') {
+    settleRestart(opts.id, false);
+    hive.setArchived(tempId, true);
+    console.log(`[worker] not restoring ${tempId}: ${temp?.released ? 'it was released' : 'it already signaled done'}`);
+    return { ok: false, error: 'its job is done (a finished temp is archived, not restored)', finishedTemp: true };
+  }
+  if (tempId && revival === 'regular') {
     hive.setTemp(tempId, null);
     temp = undefined;
   }
@@ -4448,6 +4452,15 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
     clearTimeout(timer);
   }
 });
+
+/** Persist that a temp was let go for good, so nothing but the human's Reopen
+ *  starts it again (tempRevival). Best-effort. */
+function markTempReleased(id: string): void {
+  try {
+    const t = hive.enabled() ? hive.registry().agents[id]?.temp : undefined;
+    if (t && !t.released) hive.setTemp(id, { ...t, released: true });
+  } catch { /* best-effort */ }
+}
 
 /** pty ids whose start is still running (see the pty:spawn watchdog). */
 const spawnsInFlight = new Set<string>();
@@ -8488,6 +8501,7 @@ function processArchiveRequests(dir = archiveRequestsDir(), requester?: string):
       // restored before its hiring was persisted) needs it said here.
       if (!rec) { try { liveWebContents()?.send('hive:agentArchived', { id }); } catch { /* window torn down */ } }
     }
+    markTempReleased(id);
     hive.setArchived(id, true);
     forgetTempAccess(id);
     console.log(`[worker] archived ${id} at the request of ${requester ?? 'the orchestrator'}`);
@@ -8993,6 +9007,7 @@ async function ephemeralWorkerTick(): Promise<void> {
       if (doneAt !== null) {
         // Success: the worker already replied in-thread; just release it.
         rec.releasing = true;
+        markTempReleased(workerId);
         console.log(`[worker] ${workerId} signaled done — releasing`);
         logWork(rec, 'done', { result: workerDoneText(workerId, rec.spawnedAt) });
         // A temp another agent started reports to that agent. Its done usually
@@ -9057,6 +9072,7 @@ async function ephemeralWorkerTick(): Promise<void> {
         } catch (e) { console.error('[worker] cap warning send failed:', e); }
       } else if (stage === 'reap') {
         rec.releasing = true;
+        markTempReleased(workerId);
         console.warn(`[worker] reaping ${workerId} — token cap (${used.toLocaleString()} > ${tokenCap.toLocaleString()})`);
         logWork(rec, 'tokens');
         const root = hive.root();
@@ -9075,6 +9091,7 @@ async function ephemeralWorkerTick(): Promise<void> {
       if (idleMs === undefined) continue; // PTY already gone; teardownPty cleans up
       if (idleMs > idleTimeoutMs) {
         rec.releasing = true;
+        markTempReleased(workerId);
         console.warn(`[worker] reaping idle ${workerId} (${Math.round(idleMs / 60000)}min idle)`);
         logWork(rec, 'idle');
         informOwner(
@@ -9226,6 +9243,7 @@ ipcMain.handle('workers:stop', (_evt, workerId: string): { ok: boolean; error?: 
   if (!rec) return { ok: false, error: 'no such live worker' };
   if (rec.releasing) return { ok: true }; // already stopping
   rec.releasing = true;
+  markTempReleased(workerId);
   console.log(`[worker] manual stop requested for ${workerId}`);
   try { ptyManager.kill(workerPty(rec)); } catch (e) { return { ok: false, error: String(e) }; }
   teardownPty(workerPty(rec));
