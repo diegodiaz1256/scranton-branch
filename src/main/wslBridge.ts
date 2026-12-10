@@ -14,7 +14,9 @@
  * can (so URLs handed to agents work unchanged) and on a free port for the hook
  * server (a named pipe on Windows): HIVE_SOCK=tcp://127.0.0.1:<port>. A port
  * already taken inside the distro means mirrored networking is on and the
- * Windows service is reachable directly: that one is skipped.
+ * Windows service is reachable directly: that one is skipped. A bridge that
+ * dies while agents run is started again on its own, asking for the ports it
+ * had (agents keep HIVE_SOCK for their whole life).
  *
  * Protocol: JSON lines. bridge → app: {t:'ready', ports}, {t:'o', c, n} (a
  * connection on listener n), {t:'d', c, b} (data, base64), {t:'x', c}
@@ -51,8 +53,14 @@ const listen = (l, cb) => {
     s.on('close', () => { if (socks.delete(c)) out({ t: 'x', c }); });
     s.on('error', () => {});
   });
-  srv.on('error', (e) => cb(e.code === 'EADDRINUSE' ? 'direct' : 'failed:' + e.code));
-  srv.listen(l.port, '127.0.0.1', () => { bound.set(l.name, srv.address().port); cb(srv.address().port); });
+  // prefer: the port an any-port listener had before this bridge restarted
+  // (running agents still hold it). Taken now: any port will do.
+  let want = l.port || l.prefer || 0;
+  srv.on('error', (e) => {
+    if (!l.port && want) { want = 0; srv.listen(0, '127.0.0.1'); return; }
+    cb(e.code === 'EADDRINUSE' ? 'direct' : 'failed:' + e.code);
+  });
+  srv.listen(want, '127.0.0.1', () => { bound.set(l.name, srv.address().port); cb(srv.address().port); });
 };
 const ports = {};
 let pending = listeners.length;
@@ -179,6 +187,23 @@ export class WslBridge {
   private pendingListens = new Map<string, Promise<number | string>>();
   /** How long a new bridge may take to say 'ready'. */
   startTimeoutMs = 30_000;
+  /** The port each any-port listener (the hook server) last bound inside WSL.
+   *  A relaunched bridge asks for it again: running agents keep that port in
+   *  HIVE_SOCK, and a new one would leave their hooks talking to nothing. */
+  private boundBefore = new Map<string, number>();
+  /** Set by stop(): an exit after it is not relaunched. */
+  private stopped = false;
+  /** A bridge that agents already used is started again when it dies, without
+   *  waiting for the next agent to start; tries since the last 'ready'. */
+  private everReady = false;
+  private relaunches = 0;
+  private relaunchTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Pause before relaunch n (ms); none left: wait for the next agent. */
+  relaunchMs: readonly number[] = [1000, 2000, 5000, 10_000, 30_000];
+  /** Whether anything still needs the bridge (live agents in the distro).
+   *  False: a bridge that died is left down (a `wsl --shutdown` must not
+   *  start the distro again for nobody). */
+  keepAlive: () => boolean = () => true;
 
   constructor(
     readonly distro: string,
@@ -190,8 +215,10 @@ export class WslBridge {
   /** Start (once) and resolve with the ports agents should use inside WSL. */
   start(): Promise<BridgePorts> {
     if (this.ready) return this.ready;
+    this.stopped = false;
+    if (this.relaunchTimer) { clearTimeout(this.relaunchTimer); this.relaunchTimer = null; }
     this.ready = new Promise<BridgePorts>((resolve, reject) => {
-      const spec = JSON.stringify(this.listeners.map((l) => ({ name: l.name, port: l.port })));
+      const spec = JSON.stringify(this.listeners.map((l) => this.spec(l)));
       const inv = wslCommand(this.distro, '/', 'node', ['-e', BRIDGE_SCRIPT, spec]);
       const p = spawn(inv.file, inv.args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       this.proc = p;
@@ -201,7 +228,7 @@ export class WslBridge {
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        if (this.proc === p) { this.proc = null; this.ready = null; this.ports = {}; }
+        if (this.proc === p) { this.proc = null; this.ready = null; this.ports = {}; this.relaunchLater(); }
         try { p.kill(); } catch { /* gone */ }
         reject(new Error(`${describeWslError('timed out', this.distro)} (the bridge into ${this.distro} did not start in ${Math.round(this.startTimeoutMs / 1000)}s)`));
       }, this.startTimeoutMs);
@@ -233,6 +260,7 @@ export class WslBridge {
         for (const w of this.waiting.values()) w('failed:exited');
         this.waiting.clear();
         this.pendingListens.clear();
+        this.relaunchLater();
         if (!settled) { settled = true; clearTimeout(timer); reject(new Error(`the WSL bridge into ${this.distro} stopped (exit ${code}). ${errTail.trim() ? describeWslError(errTail, this.distro) : 'It ended without a message: security software may have stopped it, or node is missing inside the distro.'}`)); }
       });
       createInterface({ input: p.stdout! }).on('line', (line) => {
@@ -240,10 +268,14 @@ export class WslBridge {
         try { m = JSON.parse(line); } catch { return; }
         if (m.t === 'ready' && m.ports) {
           this.ports = { ...m.ports };
+          for (const [n, port] of Object.entries(m.ports)) this.remember(n, port);
+          this.everReady = true;
+          this.relaunches = 0;
           if (!settled) { settled = true; clearTimeout(timer); resolve(m.ports); }
         } else if (m.t === 'listening' && m.n) {
           const p = (m as { p?: number | string }).p ?? 'failed';
           this.ports[m.n] = p;
+          this.remember(m.n, p);
           this.waiting.get(m.n)?.(p);
           this.waiting.delete(m.n);
         } else if (m.t === 'o' && Number.isSafeInteger(m.c) && (m.c as number) > 0 && !this.socks.has(m.c as number)) {
@@ -312,11 +344,38 @@ export class WslBridge {
       let done = false;
       const finish = (v: number | string) => { if (done) return; done = true; this.pendingListens.delete(l.name); resolve(v); };
       this.waiting.set(l.name, finish);
-      this.send({ t: 'listen', name: l.name, port: l.port });
+      this.send({ t: 'listen', ...this.spec(l) });
       setTimeout(() => { if (this.waiting.get(l.name) === finish) this.waiting.delete(l.name); finish('failed:timeout'); }, 10_000).unref?.();
     });
     this.pendingListens.set(l.name, p);
     return p;
+  }
+
+  /** What the Linux half is asked to listen on for `l`. */
+  private spec(l: { name: string; port: number }): { name: string; port: number; prefer?: number } {
+    const prefer = l.port ? undefined : this.boundBefore.get(l.name);
+    return prefer ? { name: l.name, port: l.port, prefer } : { name: l.name, port: l.port };
+  }
+
+  private remember(name: string, port: number | string): void {
+    const l = this.listeners.find((x) => x.name === name);
+    if (l && !l.port && typeof port === 'number') this.boundBefore.set(name, port);
+  }
+
+  /** The bridge died (or never came up) after agents had used it: start it
+   *  again with every listener, on the same ports, after a pause. */
+  private relaunchLater(): void {
+    if (this.stopped || !this.everReady || this.relaunchTimer) return;
+    const wait = this.relaunchMs[this.relaunches];
+    if (wait === undefined) { this.log(`[wsl-bridge ${this.distro}] not relaunched after ${this.relaunches} tries; the next agent start tries again`); return; }
+    this.relaunches++;
+    this.relaunchTimer = setTimeout(() => {
+      this.relaunchTimer = null;
+      if (this.stopped || this.ready || !this.keepAlive()) return;
+      this.log(`[wsl-bridge ${this.distro}] relaunching (try ${this.relaunches})`);
+      this.start().catch((e) => this.log(`[wsl-bridge ${this.distro}] relaunch failed: ${e instanceof Error ? e.message : String(e)}`));
+    }, wait);
+    this.relaunchTimer.unref?.();
   }
 
   private send(m: unknown): void {
@@ -338,6 +397,8 @@ export class WslBridge {
   }
 
   stop(): void {
+    this.stopped = true;
+    if (this.relaunchTimer) { clearTimeout(this.relaunchTimer); this.relaunchTimer = null; }
     for (const s of this.socks.values()) s.destroy();
     this.socks.clear();
     try { this.proc?.stdin?.end(); } catch { /* gone */ }

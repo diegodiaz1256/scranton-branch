@@ -5452,6 +5452,9 @@ function wslBridgeFor(distro: string): WslBridge {
   let b = wslBridges.get(distro);
   if (b) return b;
   b = new WslBridge(distro, [], (m) => console.log(m));
+  // Relaunched on its own after dying only while agents in this distro run.
+  const d = distro.toLowerCase();
+  b.keepAlive = () => ptyManager.list().some((s) => agentWslPlace(s.cwd, hive.wslRoot()?.distro)?.distro.toLowerCase() === d);
   wslBridges.set(distro, b);
   return b;
 }
