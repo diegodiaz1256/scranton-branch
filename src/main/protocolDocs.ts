@@ -54,12 +54,17 @@ Every file has a single writer, and only the harness runs git.`
   "subject": "one-line summary",
   "body": "the details",
   "conversation": "carry this across a thread (optional)",
-  "in_reply_to": "<message id you're replying to> (optional)"
+  "in_reply_to": "<message id you're replying to> (optional)",
+  "supersedes": "<id of your own earlier message this one replaces> (optional)"
 }
 \`\`\`
 
 The harness fills in \`id\`, \`from\`, \`hops\`, and timestamps. An \`id\` or \`from\` you write is replaced
 (your \`id\` travels as \`agent_id_hint\`, and an \`in_reply_to\` naming it still threads).
+
+- Replying with \`in_reply_to\` files the message you answer under your \`inbox/.done/\`.
+- \`supersedes\` corrects or cancels a message you sent earlier: if the recipient has not handled it
+  yet, the harness files it under their \`inbox/.done/\` (marked \`superseded_by\`) so it is never acted on.
 
 - Only \`request\`, \`query\` and \`propose\` expect a reply. \`inform\` and \`done\` are terminal — don't
   reply to them, or two agents loop forever.

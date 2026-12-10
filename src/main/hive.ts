@@ -116,6 +116,12 @@ export interface HiveMessage {
    *  overwrite, another message in the recipient's inbox); this keeps the
    *  agent's own label for its threading. */
   agent_id_hint?: string;
+  /** A message this one replaces (an earlier one from the same sender, e.g. a
+   *  correction or a cancel). If the recipient has not handled it yet, the
+   *  router files the old one under inbox/.done/ (marked `superseded_by`). */
+  supersedes?: string;
+  /** Set by the router on a message it filed because a later one replaced it. */
+  superseded_by?: string;
 }
 
 /** One hive message reshaped for the voice read-layer (`hive:messages`): the
@@ -2979,8 +2985,35 @@ export class HiveManager {
       hops: Math.max(0, Math.min(typeof partial.hops === 'number' ? partial.hops : 0, HOP_CAP)),
       requires_reply: partial.requires_reply ?? ['request', 'query', 'propose'].includes(act),
       needs_human: partial.needs_human ?? false,
-      created_at: partial.created_at ?? new Date().toISOString()
+      created_at: partial.created_at ?? new Date().toISOString(),
+      ...(typeof partial.supersedes === 'string' && SAFE_MSG_ID.test(partial.supersedes.trim())
+        ? { supersedes: partial.supersedes.trim() } : {})
     };
+  }
+
+  /**
+   * Move `agentId`'s inbox message `msgId` to inbox/.done/, optionally marking
+   * why. Only a plain message id, only when it is still pending, and only when
+   * `from` (if given) sent it. False when nothing moved. Never throws.
+   */
+  private fileInboxMessage(agentId: string, msgId: string, opts: { from?: string; mark?: Partial<HiveMessage> } = {}): boolean {
+    if (!SAFE_MSG_ID.test(msgId) || !SAFE_MSG_ID.test(agentId)) return false;
+    const inbox = join(this.agentDir(agentId), 'inbox');
+    const src = join(inbox, `${msgId}.json`);
+    try {
+      if (!existsSync(src)) return false;
+      const msg = JSON.parse(readFileSync(src, 'utf8')) as HiveMessage;
+      if (opts.from && msg.from !== opts.from) return false;
+      mkdirSync(join(inbox, '.done'), { recursive: true });
+      const dest = join(inbox, '.done', `${msgId}.json`);
+      if (opts.mark) {
+        this.atomicWriteJson(dest, { ...msg, ...opts.mark });
+        rmSync(src, { force: true });
+      } else {
+        renameSync(src, dest);
+      }
+      return true;
+    } catch { return false; }
   }
 
   /** Atomically deliver a message into a recipient agent's inbox.
@@ -3166,6 +3199,17 @@ export class HiveManager {
         this.bounceToGod(msg, godId, `[undeliverable — no agent "${t}" on this floor; check the id against the roster] ${msg.subject}`);
       }
     }
+    // A message that replaces an earlier one from the same sender: where the
+    // earlier one is still unread, file it so it is never acted on. Already
+    // handled? It stays where it is; the recipient sees `supersedes` and the
+    // protocol says how to treat it (never undo finished work unasked).
+    if (msg.supersedes) {
+      for (const t of delivered) {
+        if (this.fileInboxMessage(t, msg.supersedes, { from: msg.from, mark: { superseded_by: msg.id } })) {
+          this.appendLog({ kind: 'superseded', from: msg.from, to: t, id: msg.supersedes, by: msg.id });
+        }
+      }
+    }
     this.appendLog({ kind: 'message', from: msg.from, to: msg.to, act: msg.act, subject: msg.subject, id: msg.id, delivered });
     this.emitMessage(msg, targets);
     // Main-process observer (e.g. the closing-time controller watching for the
@@ -3327,7 +3371,16 @@ export class HiveManager {
         if (typeof partial.from === 'string' && partial.from !== id) {
           this.appendLog({ kind: 'outbox-from-replaced', from: id, claimed: partial.from.slice(0, 128), id: msg.id });
         }
-        if (msg.in_reply_to) msg.in_reply_to = this.threadRef(id, msg.to, msg.in_reply_to);
+        if (msg.in_reply_to) {
+          msg.in_reply_to = this.threadRef(id, msg.to, msg.in_reply_to);
+          // Answering a message is handling it: file it for the sender, so the
+          // inbox (and the roster's backlog) holds only what is still open.
+          if (this.fileInboxMessage(id, msg.in_reply_to)) {
+            this.appendLog({ kind: 'inbox-filed-on-reply', agentId: id, id: msg.in_reply_to });
+          }
+        }
+        // `supersedes` may name the sender's own label for its earlier message.
+        if (msg.supersedes) msg.supersedes = this.threadRef(id, msg.to, msg.supersedes);
         const hint = typeof partial.id === 'string' ? partial.id.trim().slice(0, 128) : '';
         if (hint) {
           msg.agent_id_hint = hint;
