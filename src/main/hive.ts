@@ -24,7 +24,7 @@ import { gitInvocation, linuxizeText, parseWslPath, runInDistro, runInDistroAsyn
 import {
   existsSync, mkdirSync, readFileSync, writeFileSync, renameSync,
   readdirSync, statSync, lstatSync, realpathSync, rmSync, appendFileSync,
-  symlinkSync, unlinkSync, copyFileSync, cpSync, chmodSync, openSync, readSync, closeSync, fstatSync
+  constants, symlinkSync, unlinkSync, copyFileSync, cpSync, chmodSync, openSync, readSync, closeSync, fstatSync
 } from 'node:fs';
 import { join, dirname, basename, isAbsolute, relative, resolve, posix, sep } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
@@ -67,6 +67,7 @@ import { resolvePiModelHosts } from '../shared/piModelHosts';
 import { MD_SKILLS } from './skillsCli';
 import { copySkillTreeSync, restoreExecBits } from './skillArchive';
 import { isOwnDir, isPlainFile, ownDirUnder, readOwnFile, readOwnFileAsync, removeNoFollow, renameInto, writeOwnFile } from './noFollowFs';
+import { ensureMineIgnore } from './mineIgnore';
 import { contextDenyPatterns, sweepContextFiles } from './contextSweep';
 import { readOfficeSkills, skillReaches, type OfficeSkills, type SkillPolicy } from '../shared/skillRequests';
 import { MD_BROWSE } from './browseCli';
@@ -390,10 +391,8 @@ function shortRand(): string {
 const PROXY_BIND_ATTEMPTS = 3;
 const PROXY_BIND_BACKOFF_MS = [250, 750];
 
-const MINE_IGNORE_LINES = ['settings.json', 'cursor.json', 'inbox/', 'outbox/', '.codex/'];
+// MINE_IGNORE_LINES and ensureMineIgnore live in mineIgnore.ts (shared with memory.ts).
 
-/** Idempotently ensure `<agentDir>/.gitignore` excludes the non-memory files.
- *  Append-only: writes only the missing lines, leaving any existing entries. */
 /** The git work tree `dir` is in (where `.git` is, walking up), or null. */
 export function enclosingGitRepo(dir: string): string | null {
   let cur = dir;
@@ -404,17 +403,6 @@ export function enclosingGitRepo(dir: string): string | null {
     cur = up;
   }
   return null;
-}
-
-function ensureMineIgnore(agentDir: string): void {
-  const path = join(agentDir, '.gitignore');
-  // An agent's own folder: never read or write through a link it put there.
-  const existing = readOwnFile(path) ?? '';
-  const have = new Set(existing.split('\n').map((l) => l.trim()));
-  const missing = MINE_IGNORE_LINES.filter((l) => !have.has(l));
-  if (missing.length === 0) return;
-  const prefix = existing && !existing.endsWith('\n') ? existing + '\n' : existing;
-  try { writeOwnFile(path, prefix + missing.join('\n') + '\n'); } catch { /* best-effort */ }
 }
 
 /**
@@ -1314,9 +1302,17 @@ export class HiveManager {
     // agent's memory.md, outbox/.sent -> ~/.gemini) must be replaced, never
     // followed. The god also gets research/ and lists/ swept of files its CLI
     // would load as instructions (contextSweep.ts).
+    try {
+      if (lstatSync(dir).isSymbolicLink()) {
+        throw new Error(`agents/${meta.id} is a link (to somewhere else on the disk), not the agent's folder: remove the link and start the agent again`);
+      }
+    } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
     ownDirUnder(dir, 'inbox', '.done');
     ownDirUnder(dir, 'outbox', '.sent');
-    if (meta.isGod) await this.sweepContext();
+    // Waited for at most a moment (a big research/ over \\wsl.localhost is
+    // slow); the rest finishes in the background, and the deliverables scan
+    // sweeps again.
+    if (meta.isGod) await Promise.race([this.sweepContext(), new Promise((r) => setTimeout(r, 1500))]);
 
     // Resolve role BEFORE writing identity.md. A restart passes the floor
     // roster's `description`, which can be a status caption ("on standby").
@@ -1341,13 +1337,13 @@ export class HiveManager {
     this.syncOfficeSkills(meta.id);
 
     const memory = join(dir, 'memory.md');
-    if (!this.ownFileThere(memory)) {
+    if (this.seedable(memory, meta.id)) {
       // Sections the Memory screen shows per project (shared/memorySections.ts).
       writeOwnFile(memory, memoryTemplate(meta.name, meta.id, this.projectTypeOf(meta.cwd)));
     }
     ensureMineIgnore(dir); // keep settings.json / cursor / messages out of mempalace's index
     const cursor = join(dir, 'cursor.json');
-    if (!this.ownFileThere(cursor)) writeOwnFile(cursor, JSON.stringify({ lastProcessed: null }, null, 2));
+    if (this.seedable(cursor, meta.id)) writeOwnFile(cursor, JSON.stringify({ lastProcessed: null }, null, 2));
 
     // upsert registry — spread the PRIOR entry first so a respawn preserves
     // fields the spawn `meta` doesn't carry, above all `sessionId`. Without this,
@@ -2488,8 +2484,8 @@ export class HiveManager {
   private keepOutOfHistory(id: string, dir: string): void {
     try {
       const gi = join(dir, '.gitignore');
-      const cur = existsSync(gi) ? readFileSync(gi, 'utf8') : '';
-      if (!cur.split(/\r?\n/).includes('*')) writeFileSync(gi, `*\n${cur}`, 'utf8');
+      const cur = readOwnFile(gi) ?? '';
+      if (!cur.split(/\r?\n/).includes('*')) writeOwnFile(gi, `*\n${cur}`);
       const root = this.root();
       if (root && existsSync(join(root, '.git'))) this.git(['rm', '-r', '--cached', '--quiet', '--ignore-unmatch', '--', `agents/${id}`], root);
     } catch (e) { console.error('[hive] keepOutOfHistory', id, e); }
@@ -3369,22 +3365,36 @@ export class HiveManager {
     return routed;
   }
 
-  /** A plain file of its own at `p` (not a link, a hard link or a folder). */
-  private ownFileThere(p: string): boolean {
-    try { return isPlainFile(lstatSync(p)); } catch { return false; }
+  /** A file main seeds once (memory.md, cursor.json): only where nothing is
+   *  there. A link or hard link in its place is left alone (main neither
+   *  writes through it nor replaces the agent's own) and logged. */
+  private seedable(p: string, agentId: string): boolean {
+    let st: ReturnType<typeof lstatSync>;
+    try { st = lstatSync(p); } catch (e) { return (e as NodeJS.ErrnoException).code === 'ENOENT'; }
+    if (!isPlainFile(st)) this.appendLog({ kind: 'agent-file-not-plain', agentId, file: basename(p) });
+    return false;
   }
 
   /** Rename the files an agent CLI would load as instructions out of
    *  research/ and lists/ (contextSweep.ts), which every agent writes and the
    *  god reads. Run before each god spawn and on the deliverables scan. */
-  async sweepContext(): Promise<string[]> {
+  private sweeping: Promise<string[]> | null = null;
+  sweepContext(): Promise<string[]> {
+    // One sweep at a time: the deliverables list is polled, and a god spawn
+    // may come while one runs. Callers share the running one.
+    if (this.sweeping) return this.sweeping;
     const root = this.root();
-    if (!root) return [];
-    try {
-      const { moved } = await sweepContextFiles([join(root, 'research'), join(root, 'lists')]);
-      if (moved.length) this.appendLog({ kind: 'context-swept', count: moved.length, paths: moved.slice(0, 20).map((p) => relative(root, p)) });
-      return moved;
-    } catch { return []; }
+    if (!root) return Promise.resolve([]);
+    this.sweeping = (async () => {
+      try {
+        const { moved, truncated } = await sweepContextFiles([join(root, 'research'), join(root, 'lists')]);
+        // log.jsonl feeds the activity stream the UI shows.
+        if (moved.length) this.appendLog({ kind: 'context-swept', count: moved.length, paths: moved.slice(0, 20).map((p) => relative(root, p)) });
+        if (truncated) this.appendLog({ kind: 'context-sweep-truncated' });
+        return moved;
+      } catch { return []; } finally { this.sweeping = null; }
+    })();
+    return this.sweeping;
   }
 
   /** An agent's outbox and outbox/.sent as real folders inside its own
@@ -3551,7 +3561,7 @@ export class HiveManager {
   seedMemory(id: string, text: string): boolean {
     const dir = this.agentDir(id);
     const p = join(dir, 'memory.md');
-    if (this.ownFileThere(p)) return false;
+    if (!this.seedable(p, id)) return false;
     mkdirSync(dir, { recursive: true });
     writeOwnFile(p, this.forAgent(text));
     return true;
@@ -3820,8 +3830,12 @@ export class HiveManager {
       const authSrc = join(userHome, 'auth.json');
       const authDest = join(home, 'auth.json');
       if (existsSync(authSrc) && !existsSync(authDest)) {
+        // Not there, or a link to nothing (one the agent could have aimed at a
+        // file of the user's): the name goes first, and a copy never lands
+        // through a link.
+        try { removeNoFollow(authDest); } catch { /* below */ }
         try { this.linkPath(authSrc, authDest, false); }
-        catch { try { copyFileSync(authSrc, authDest); } catch { /* best-effort */ } }
+        catch { try { copyFileSync(authSrc, authDest, constants.COPYFILE_EXCL); } catch { /* best-effort */ } }
       }
       // The managed app-server daemon used by Codex Remote Control is launched
       // from the standalone install rooted at $CODEX_HOME/packages. Share the
@@ -4066,11 +4080,11 @@ export class HiveManager {
    *  runs bubblewrap with no network, relaying only the app's loopback ports
    *  and HTTPS to its model provider's hosts (netgate.ts). */
   private custodianNetgate(dir: string, piDir: string, bwrap: string[], modelHosts?: unknown, customBaseUrls: string[] = []): { command: string; args: string[] } {
-    const gateDir = join(dir, '.netgate');
-    mkdirSync(gateDir, { recursive: true });
+    // The custodian's own folder: no link there is followed (noFollowFs.ts).
+    const gateDir = ownDirUnder(dir, '.netgate');
     const script = join(gateDir, 'sb-netgate.cjs');
-    for (const [p, c] of withToolAliases([[script, MD_NETGATE]])) writeFileSync(p, c, 'utf8');
-    const read = (f: string): string | null => { try { return readFileSync(join(piDir, f), 'utf8'); } catch { return null; } };
+    for (const [p, c] of withToolAliases([[script, MD_NETGATE]])) writeOwnFile(p, c);
+    const read = (f: string): string | null => readOwnFile(join(piDir, f));
     const hosts = resolvePiModelHosts([...piModelHosts(read('settings.json'), read('models.json')), ...customProviderHosts(customBaseUrls)], modelHosts);
     const lin = (p: string): string => this.forAgent(p).replace(/\\/g, '/');
     const node = this.nodeCommand();
@@ -4614,11 +4628,9 @@ export class HiveManager {
   }
   private atomicWriteJson(p: string, data: unknown): void {
     if (p.endsWith('registry.json')) this.registryCache = null;
-    const tmp = `${p}.tmp-${shortRand()}`;
-    // Exclusive: never through a link someone left under the temp name. The
-    // rename replaces whatever is at `p` (a link included) without following it.
-    writeOwnFile(tmp, JSON.stringify(data, null, 2));
-    renameSync(tmp, p);
+    // A temp file then a rename (writeOwnFile): never through a link left
+    // at `p` or under the temp name.
+    writeOwnFile(p, JSON.stringify(data, null, 2));
   }
 
   // — git (single committer, retry + stale-lock recovery) —
