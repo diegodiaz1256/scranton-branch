@@ -8,7 +8,8 @@
  * every call through unchecked: an agent's Write/Edit reached anywhere on the
  * disk while "the hive had a problem".
  *
- * Now a hive agent's hook tries again for a few seconds and, still without an
+ * Now a hive agent's hook tries again (up to 25 seconds for a tool call:
+ * under the 30s hook timeout Gemini and Codex give it) and, still without an
  * answer, decides from the folders it was given at spawn (HIVE_GUARD):
  * - a file write inside its folders goes ahead; outside them, or to one of the
  *   office's control files, it is refused;
@@ -22,31 +23,44 @@
  */
 export const HOOK_OFFLINE_JS = String.raw`
 var HIVE_GUARD = (function () { try { return JSON.parse(process.env.HIVE_GUARD || 'null'); } catch (e) { return null; } })();
-// Ask the office: one payload, its raw answer, or null when none came. A
-// refused or missing socket is tried again (the app may be restarting its
-// hook server) up to tries times; the whole wait is capped at waitMs.
+// Ask the office: one payload, its raw answer, or null when none came. Any
+// attempt without an answer is tried again, up to tries times, with a growing
+// pause (0.5s, 1s, 2s, then 4s); the whole wait is capped at waitMs. That
+// covers a refused or missing socket (the app restarting its hook server) and
+// a connection that closed or failed with nothing said: in WSL the agent
+// always reaches the local bridge at once, and it is the bridge's own link to
+// the app (a busy Windows pipe, a bridge restarting) that gave no answer.
 function officeAsk(connect, sock, payload, waitMs, tries, cb) {
-  var done = false, attempt = 0, timer = null, c = null;
+  var done = false, attempt = 0, timer = null, c = null, t0 = Date.now();
   // Never leaves a connection open: a long-lived CLI (pi, OpenCode) asks on
   // every tool call.
   function finish(v) { if (done) return; done = true; if (timer && typeof clearTimeout === 'function') clearTimeout(timer); try { if (c) c.destroy(); } catch (e) {} cb(v); }
   timer = setTimeout(function () { finish(null); }, waitMs);
-  function retry() { if (attempt < tries) setTimeout(go, 1000); else finish(null); }
+  function retry() {
+    if (done) return;
+    try { if (c) c.destroy(); } catch (e) {}
+    c = null;
+    var pause = Math.min(4000, 500 * Math.pow(2, attempt - 1));
+    if (attempt < tries && Date.now() - t0 + pause < waitMs) setTimeout(go, pause); else finish(null);
+  }
   function go() {
     if (done) return;
     if (!sock) return finish(null);
     attempt++;
-    var resp = '', connected = false;
+    // over: this attempt has ended (an 'error' can follow an 'end'); it must
+    // not schedule a second retry.
+    var resp = '', over = false, me = null;
+    function next() { if (over || c !== me) return; over = true; retry(); }
     try {
       var s = String(sock);
-      c = connect(s.indexOf('tcp://') === 0 ? { host: '127.0.0.1', port: Number(s.slice(s.lastIndexOf(':') + 1)) } : s, function () { connected = true; try { c.write(JSON.stringify(payload) + '\n'); } catch (e) {} });
-    } catch (e) { return retry(); }
-    try { c.setEncoding('utf8'); } catch (e) {}
-    c.on('data', function (d) { resp += d; });
+      me = c = connect(s.indexOf('tcp://') === 0 ? { host: '127.0.0.1', port: Number(s.slice(s.lastIndexOf(':') + 1)) } : s, function () { try { me.write(JSON.stringify(payload) + '\n'); } catch (e) {} });
+    } catch (e) { me = c = null; return retry(); }
+    try { me.setEncoding('utf8'); } catch (e) {}
+    me.on('data', function (d) { resp += d; });
     // The office always answers with a JSON body: nothing at all (a relay
-    // whose far end is down) is no answer.
-    c.on('end', function () { if (resp.trim()) finish(resp); else if (!connected) retry(); else finish(null); });
-    c.on('error', function () { if (!connected) retry(); else finish(null); });
+    // whose far end is down or busy) is no answer, and is asked again.
+    me.on('end', function () { if (over || c !== me) return; if (resp.trim()) { over = true; finish(resp); } else next(); });
+    me.on('error', next);
   }
   go();
 }

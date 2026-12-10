@@ -5098,7 +5098,7 @@ process.stdin.on('end', () => {
   // the app restarts); with none, officeOffline decides (hookOffline.ts).
   // Every other event goes on at once: a dead app never stops the agent.
   const pre = payload.hook_event_name === 'PreToolUse';
-  officeAsk(net.createConnection, sock, payload, pre ? 8000 : 5000, pre ? 3 : 1, (resp) => {
+  officeAsk(net.createConnection, sock, payload, pre ? 25000 : 5000, pre ? 10 : 1, (resp) => {
     if (resp) process.stdout.write(resp);
     else if (pre) {
       const why = officeOffline(payload.tool_name, payload.tool_input, payload.cwd);
@@ -5164,7 +5164,7 @@ process.stdin.on('end', () => {
   };
   // No answer to a tool call: officeOffline decides (hookOffline.ts).
   const pre = event === 'PreToolUse';
-  officeAsk(net.createConnection, sock, payload, pre ? 8000 : 5000, pre ? 3 : 1, (r) => {
+  officeAsk(net.createConnection, sock, payload, pre ? 25000 : 5000, pre ? 10 : 1, (r) => {
     if (r) { resp = r; return done(); }
     const why = pre ? officeOffline(tc.name, tc.args, payload.cwd) : null;
     if (why) { try { process.stdout.write(JSON.stringify({ decision: 'deny', reason: why })); } catch (_) {} }
@@ -5226,7 +5226,7 @@ function ask(payload) {
   return new Promise(function (resolve) {
     payload.agent_id = payload.agent_id || AGENT;
     if (SID && !payload.session_id) payload.session_id = SID;
-    officeAsk(net.createConnection, SOCK, payload, 8000, 3, function (resp) {
+    officeAsk(net.createConnection, SOCK, payload, 25000, 10, function (resp) {
       if (!resp) return resolve(officeOffline(payload.tool_name, payload.tool_input));
       try { var r = JSON.parse(resp); var h = r.hookSpecificOutput; resolve(h && h.permissionDecision === 'deny' ? (h.permissionDecisionReason || 'Refused by the office.') : null); }
       catch (e) { resolve(officeOffline(payload.tool_name, payload.tool_input)); }
@@ -5323,7 +5323,7 @@ function ask(payload) {
   return new Promise((resolve) => {
     payload.agent_id = payload.agent_id || AGENT;
     if (SID && !payload.session_id) payload.session_id = SID;
-    officeAsk(createConnection, SOCK, payload, 8000, 3, (resp) => {
+    officeAsk(createConnection, SOCK, payload, 25000, 10, (resp) => {
       if (!resp) return resolve(officeOffline(payload.tool_name, payload.tool_input));
       try { const h = JSON.parse(resp).hookSpecificOutput; resolve(h && h.permissionDecision === 'deny' ? (h.permissionDecisionReason || 'Refused by the office.') : null); }
       catch (e) { resolve(officeOffline(payload.tool_name, payload.tool_input)); }
@@ -5655,7 +5655,7 @@ process.stdin.on('end', () => {
   };
   // No answer to a tool call: officeOffline decides (hookOffline.ts).
   const pre = payload.hook_event_name === 'PreToolUse';
-  officeAsk(net.createConnection, sock, payload, pre ? 8000 : 5000, pre ? 3 : 1, (r) => {
+  officeAsk(net.createConnection, sock, payload, pre ? 25000 : 5000, pre ? 10 : 1, (r) => {
     if (r) { resp = r; return done(); }
     const why = pre ? officeOffline(payload.tool_name, payload.tool_input, payload.cwd) : null;
     if (why) { try { process.stdout.write(JSON.stringify({ decision: 'deny', reason: why })); } catch (_) {} }
@@ -5729,7 +5729,7 @@ process.stdin.on('end', () => {
   };
   // No answer to a tool call: officeOffline decides (hookOffline.ts).
   const pre = payload.hook_event_name === 'PreToolUse';
-  officeAsk(net.createConnection, sock, payload, pre ? 8000 : 5000, pre ? 3 : 1, (r) => {
+  officeAsk(net.createConnection, sock, payload, pre ? 25000 : 5000, pre ? 10 : 1, (r) => {
     if (r) { resp = r; return done(); }
     const why = pre ? officeOffline(payload.tool_name, payload.tool_input, payload.cwd) : null;
     if (why) { try { process.stdout.write(JSON.stringify({ decision: 'deny', reason: why })); } catch (_) {} }

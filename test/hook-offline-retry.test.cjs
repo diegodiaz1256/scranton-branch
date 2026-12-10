@@ -1,0 +1,75 @@
+'use strict';
+// officeAsk (src/shared/hookOffline.ts): a connection that reaches the relay
+// but gets no answer (a WSL bridge whose pipe to the app was busy) is asked
+// again, not read as "the office is down" on the first try.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const net = require('node:net');
+const loadTs = require('./load-ts.cjs');
+
+const { HOOK_OFFLINE_JS } = loadTs('src/shared/hookOffline.ts');
+const officeAsk = new Function(HOOK_OFFLINE_JS + '\nreturn officeAsk;')();
+
+// A server that hangs up (silently or with a reset) the first `fails`
+// connections, then answers.
+async function flaky(t, fails, how) {
+  let seen = 0;
+  const srv = net.createServer((c) => {
+    c.on('error', () => {});
+    c.once('data', () => {
+      seen++;
+      if (seen <= fails) { if (how === 'reset') c.resetAndDestroy(); else c.end(); }
+      else c.end('{"ok":true}\n');
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  t.after(() => srv.close());
+  return { sock: `tcp://127.0.0.1:${srv.address().port}`, seen: () => seen };
+}
+
+const ask = (sock, waitMs, tries) => new Promise((resolve) => {
+  const t0 = Date.now();
+  officeAsk(net.createConnection, sock, { hook_event_name: 'PreToolUse' }, waitMs, tries, (r) => resolve({ r, ms: Date.now() - t0 }));
+});
+
+test('a connection closed with no answer is asked again', async (t) => {
+  const s = await flaky(t, 2, 'end');
+  const { r } = await ask(s.sock, 10000, 5);
+  assert.equal(r.trim(), '{"ok":true}');
+  assert.equal(s.seen(), 3);
+});
+
+test('an error after connecting is asked again', async (t) => {
+  if (typeof net.Socket.prototype.resetAndDestroy !== 'function') { t.skip('needs socket.resetAndDestroy'); return; }
+  const s = await flaky(t, 1, 'reset');
+  const { r } = await ask(s.sock, 10000, 5);
+  assert.equal(r.trim(), '{"ok":true}');
+  assert.equal(s.seen(), 2);
+});
+
+test('tries caps the attempts; no answer at all is null', async (t) => {
+  const s = await flaky(t, 100, 'end');
+  const { r } = await ask(s.sock, 10000, 2);
+  assert.equal(r, null);
+  assert.equal(s.seen(), 2);
+});
+
+test('waitMs caps the whole wait, retries included', async (t) => {
+  const s = await flaky(t, 100, 'end');
+  const { r, ms } = await ask(s.sock, 1200, 50);
+  assert.equal(r, null);
+  assert.ok(ms < 2000, `gave up after ${ms}ms`);
+  assert.ok(s.seen() >= 2 && s.seen() <= 3, `asked ${s.seen()} times`);
+});
+
+test('a refused socket is still tried again', async () => {
+  const probe = net.createServer();
+  await new Promise((r) => probe.listen(0, '127.0.0.1', r));
+  const port = probe.address().port;
+  await new Promise((r) => probe.close(r));
+  let calls = 0;
+  const connect = (...a) => { calls++; return net.createConnection(...a); };
+  const r = await new Promise((resolve) => officeAsk(connect, `tcp://127.0.0.1:${port}`, {}, 5000, 3, resolve));
+  assert.equal(r, null);
+  assert.equal(calls, 3);
+});
