@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { join, resolve } from 'node:path';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { lstat, readdir, rmdir, unlink } from 'node:fs/promises';
 import { openForRead, safeResolve } from './fs';
 import { gitInvocation, parseWslPath, toWslUnc } from './wsl';
@@ -288,6 +288,22 @@ export function worktreeBaseLabel(branch: string | null | undefined, sha: string
   return branch || short || 'HEAD';
 }
 
+/** One spelling of a path for comparing it with what git reports: resolved,
+ *  symlinks and Windows 8.3 short names expanded (git prints the long,
+ *  real path: `C:/Users/RUNNER~1/...` vs `C:/Users/runneradmin/...`), one kind
+ *  of slash, no trailing slash, and case-folded on Windows. A path that does
+ *  not exist is compared as resolved. */
+export function canonicalPath(p: string): string {
+  let out = resolve(p);
+  try { out = realpathSync.native(out); } catch { /* missing: keep resolved */ }
+  out = out.replace(/[\\/]+/g, '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? out.toLowerCase() : out;
+}
+
+export function samePath(a: string, b: string): boolean {
+  return canonicalPath(a) === canonicalPath(b);
+}
+
 /** Provision an isolated git worktree for an agent at `wtPath`, branching off
  *  `baseRef` (a branch name or a commit). Tries to create a fresh `agent/<id>`
  *  branch first. If that branch already exists (a re-hire under a reused id),
@@ -304,10 +320,7 @@ export async function addWorktree(
   // would run unisolated in the user's checkout.
   const existing = await listWorktrees(cwd);
   if (Array.isArray(existing)) {
-    const same = (a: string, b: string): boolean => {
-      const n = (p: string): string => resolve(p).replace(/[\\/]+$/, '');
-      return process.platform === 'win32' ? n(a).toLowerCase() === n(b).toLowerCase() : n(a) === n(b);
-    };
+    const same = (a: string, b: string): boolean => samePath(a, b);
     const hit = existing.find((w) => same(w.path, wtPath));
     if (hit) {
       if (hit.branch === branch && existsSync(wtPath)) return { ok: true, branch, reused: true };

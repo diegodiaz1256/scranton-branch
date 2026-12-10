@@ -119,3 +119,15 @@ test('a start that fails releases the worktree it made', () => {
   assert.match(src, /if \(!res\.ok\) rollbackStartWorktree\(opts\.id\);/);
   assert.match(src, /worktreesThisStart\.add\(opts\.id\);/);
 });
+
+test('paths are compared the way git prints them: slashes, case on Windows, real path', (t) => {
+  const { samePath } = loadTs('src/main/git.ts');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md same-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // os.tmpdir() can be an 8.3 short name on Windows (C:\Users\RUNNER~1\...),
+  // while git reports the long real path.
+  assert.equal(samePath(dir, fs.realpathSync.native(dir)), true);
+  assert.equal(samePath(dir, dir.replace(/\\/g, '/') + '/'), true);
+  if (process.platform === 'win32') assert.equal(samePath(dir, dir.toUpperCase()), true);
+  assert.equal(samePath(dir, path.join(dir, 'other')), false);
+});
