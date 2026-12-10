@@ -93,6 +93,25 @@ test('supersedes files the sender\'s unread earlier message at the recipient', a
   assert.equal(filed.subject, 'do X');
 });
 
+test('supersedes by the sender\'s own label still works after a restart', async (t) => {
+  const { hive, write, done } = await floor(t);
+  write('god-1', { id: 'order-7', to: 'worker-1', act: 'request', subject: 'do X' });
+  const [order] = hive.inbox('worker-1');
+  // A new manager has no in-memory label map: the label is found by agent_id_hint.
+  const restarted = new HiveManager(() => path.dirname(hive.root()));
+  fs.writeFileSync(path.join(restarted.root(), 'agents', 'god-1', 'outbox', 'late.json'),
+    JSON.stringify({ to: 'worker-1', act: 'request', subject: 'cancel X', supersedes: 'order-7' }), 'utf8');
+  restarted.routeOnce();
+  assert.deepEqual(restarted.inbox('worker-1').map((m) => m.subject), ['cancel X']);
+  assert.deepEqual(done('worker-1'), [`${order.id}.json`]);
+});
+
+test('a supersedes naming nothing pending is logged, not silent', async (t) => {
+  const { hive, write } = await floor(t);
+  write('god-1', { to: 'worker-1', act: 'inform', subject: 'oops', supersedes: 'never-sent' });
+  assert.ok(hive.logTail(50).some((e) => e.kind === 'superseded-not-pending' && e.ref === 'never-sent'));
+});
+
 test('supersedes never files another sender\'s mail', async (t) => {
   const { hive, write } = await floor(t);
   const fromJim = hive.send({ to: 'worker-1', act: 'request', subject: 'jim asks' }, 'worker-2');

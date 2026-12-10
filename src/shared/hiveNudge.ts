@@ -21,6 +21,8 @@ export interface NudgeMail {
   act?: string;
   subject?: string;
   created_at?: string;
+  /** The earlier message this one replaces, when the sender said so. */
+  supersedes?: string;
 }
 
 /**
@@ -63,6 +65,7 @@ export function nudgeLine(m: NudgeMail): string {
   if (m.act) bits.push(oneLine(m.act, 20));
   if (m.subject) bits.push(`"${oneLine(m.subject, 80).replace(/"/g, "'")}"`);
   if (m.created_at) bits.push(oneLine(m.created_at, 40));
+  if (m.supersedes) bits.push(`supersedes ${oneLine(m.supersedes, 128)}`);
   return bits.join(' · ');
 }
 

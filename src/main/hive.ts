@@ -3197,8 +3197,18 @@ export class HiveManager {
     // protocol says how to treat it (never undo finished work unasked).
     if (msg.supersedes) {
       for (const t of delivered) {
-        if (this.fileInboxMessage(t, msg.supersedes, { from: msg.from, mark: { superseded_by: msg.id } })) {
-          this.appendLog({ kind: 'superseded', from: msg.from, to: t, id: msg.supersedes, by: msg.id });
+        // A router id, or else the sender's own label for it: the label map
+        // (threadRef) is in memory only and capped, so after a restart the
+        // label is looked up in the recipient's inbox (agent_id_hint).
+        const old = existsSync(join(this.agentDir(t), 'inbox', `${msg.supersedes}.json`))
+          ? msg.supersedes
+          : this.inbox(t).find((m) => m.from === msg.from && m.agent_id_hint === msg.supersedes)?.id;
+        if (!old) {
+          this.appendLog({ kind: 'superseded-not-pending', from: msg.from, to: t, ref: msg.supersedes, by: msg.id });
+          continue;
+        }
+        if (this.fileInboxMessage(t, old, { from: msg.from, mark: { superseded_by: msg.id } })) {
+          this.appendLog({ kind: 'superseded', from: msg.from, to: t, id: old, by: msg.id });
         }
       }
     }

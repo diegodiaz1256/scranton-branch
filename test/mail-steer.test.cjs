@@ -75,6 +75,19 @@ test('a note not yet delivered at Stop is taken back (the idle nudge covers it)'
   assert.equal(control.takeSteer('w1'), 'operator note', 'other notes stay');
 });
 
+test('a superseding message replaces the one it names in a pending note', () => {
+  const control = new ControlRegistry();
+  const steer = new MailSteer(control);
+  steer.noteHook('w1', 'PostToolUse');
+  steer.onDelivered({ ...mail('m-1', 'do X'), agent_id_hint: 'order-1' }, ['w1']);
+  steer.onDelivered(mail('m-0', 'other', 'pam-1'), ['w1']);
+  steer.onDelivered({ ...mail('m-2', 'cancel X'), supersedes: 'order-1' }, ['w1']);
+  const text = control.takeSteer('w1');
+  assert.doesNotMatch(text, /"do X"/);
+  assert.match(text, /"other"/);
+  assert.match(text, /"cancel X" · [^;]*supersedes order-1/);
+});
+
 test('the note text is one line and caps the list', () => {
   const many = Array.from({ length: 13 }, (_, i) => mail(`m-${String(i).padStart(2, '0')}`, `s${i}`));
   const text = mailSteerText(many);

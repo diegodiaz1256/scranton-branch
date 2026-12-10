@@ -41,7 +41,8 @@ const TURN_START = new Set(['UserPromptSubmit', 'PreToolUse', 'PostToolUse']);
 const TURN_END = new Set(['Stop', 'SessionStart', 'SessionEnd']);
 
 export class MailSteer {
-  private pending = new Map<string, NudgeMail[]>();
+  /** Per agent, the mail its pending note names (`hint`: the sender's own label). */
+  private pending = new Map<string, Array<NudgeMail & { hint?: string }>>();
   private inTurn = new Set<string>();
 
   constructor(private lane: SteerLane) {}
@@ -59,13 +60,22 @@ export class MailSteer {
   }
 
   /** A message was delivered to these agents' inboxes. */
-  onDelivered(msg: NudgeMail & { from?: string }, delivered: readonly string[]): void {
+  onDelivered(msg: NudgeMail & { from?: string; agent_id_hint?: string }, delivered: readonly string[]): void {
     for (const t of delivered) {
       if (!t || t === msg.from || !this.inTurn.has(t)) continue;
       // The last note was delivered (or taken back): start a fresh list.
-      const list = this.lane.hasSteer(t, MAIL_STEER_KEY) ? (this.pending.get(t) ?? []) : [];
+      let list = this.lane.hasSteer(t, MAIL_STEER_KEY) ? (this.pending.get(t) ?? []) : [];
+      // A message it replaces (by router id or the sender's own label) was
+      // filed by the router: do not keep pointing at it.
+      if (msg.supersedes) {
+        list = list.filter((m) => !(m.from === msg.from && (m.id === msg.supersedes || m.hint === msg.supersedes)));
+      }
       if (!list.some((m) => m.id === msg.id)) {
-        list.push({ id: msg.id, from: msg.from, act: msg.act, subject: msg.subject, created_at: msg.created_at });
+        list.push({
+          id: msg.id, from: msg.from, act: msg.act, subject: msg.subject, created_at: msg.created_at,
+          ...(msg.supersedes ? { supersedes: msg.supersedes } : {}),
+          ...(msg.agent_id_hint ? { hint: msg.agent_id_hint } : {})
+        });
       }
       this.pending.set(t, list);
       this.lane.steer(t, mailSteerText(list), MAIL_STEER_KEY);
