@@ -247,21 +247,63 @@ export function wslSecretRun(distro: string, cwd: string, command: string): { fi
 }
 
 /** Where each of `bins` resolves inside `distro` (null when missing), with
- *  the same login shell + version managers agents get. One wsl.exe call. */
+ *  the same login shell + version managers agents get. One wsl.exe call.
+ *  When wsl.exe failed, timed out or answered nothing, every bin is null AND
+ *  `onError` is called: a caller must not read that as "not installed". */
 export function probeInDistro(distro: string, bins: string[], onError?: (message: string) => void): Promise<Record<string, string | null>> {
   const safe = bins.filter((b) => /^[A-Za-z0-9._-]+$/.test(b));
   const script = [...WSL_SETUP, 'for b in "$@"; do printf "%s\\t%s\\n" "$b" "$(command -v "$b" 2>/dev/null)"; done'].join('; ');
   return new Promise((resolve) => {
     execFile('wsl.exe', ['-d', distro, '--exec', 'bash', '-lc', script, 'bash', ...safe], { encoding: 'buffer', timeout: 45000, windowsHide: true }, (err, stdout) => {
       const out: Record<string, string | null> = Object.fromEntries(safe.map((b) => [b, null]));
-      if (err) onError?.(describeWslError(wslFailure(err), distro));
-      if (!err) for (const line of stdout.toString('utf8').split(/\r?\n/)) {
+      if (err) { onError?.(describeWslError(wslFailure(err), distro)); resolve(out); return; }
+      let answered = 0;
+      for (const line of stdout.toString('utf8').split(/\r?\n/)) {
         const [b, p] = line.split('\t');
-        if (b && b in out) out[b] = p?.trim() || null;
+        if (b && b in out) { out[b] = p?.trim() || null; answered++; }
       }
+      if (safe.length && !answered) onError?.(`WSL (${distro}) gave no answer`);
       resolve(out);
     });
   });
+}
+
+/** What checkBinInDistro found: a bin that is there, one that is not, or no
+ *  answer from WSL (`error`), which says nothing about the bin. */
+export type BinCheck = { found: true } | { found: false; error?: string };
+
+/** How long a bin found in a distro is trusted without asking again. */
+export const BIN_FOUND_TTL_MS = 10 * 60_000;
+const binsFound = new Map<string, number>();
+
+/**
+ * Is `bin` installed inside `distro`? For a spawn's fail-fast check. A probe
+ * that fails (wsl.exe busy or slow under load, a timeout) is retried once,
+ * and if it fails again the error is returned instead of "not installed",
+ * which sent the user to install a CLI they already had. A bin found is
+ * remembered for BIN_FOUND_TTL_MS: spawning many agents asks WSL once.
+ */
+export async function checkBinInDistro(
+  distro: string,
+  bin: string,
+  probe: typeof probeInDistro = probeInDistro,
+  now: () => number = Date.now
+): Promise<BinCheck> {
+  const key = `${distro.toLowerCase()}\n${bin}`;
+  const at = binsFound.get(key);
+  if (at !== undefined && now() - at < BIN_FOUND_TTL_MS) return { found: true };
+  let error = '';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const failure: { message?: string } = {};
+    const r = await probe(distro, [bin], (m) => { failure.message = m; });
+    if (failure.message === undefined) {
+      if (!r[bin]) return { found: false };
+      binsFound.set(key, now());
+      return { found: true };
+    }
+    error = failure.message;
+  }
+  return { found: false, error };
 }
 
 /** How to install a tool inside a WSL distro (Ubuntu/Debian), when that

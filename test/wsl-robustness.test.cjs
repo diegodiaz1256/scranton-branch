@@ -85,3 +85,50 @@ test('a failed home lookup is retried later, a found one is cached', () => {
   assert.equal(calls, 2);
   assert.equal(distroHome('TestDistroB', () => 'no home here', 0), null, 'output without a path is a failure, not /root');
 });
+
+/** A fake probeInDistro answering from a list, one entry per call:
+ *  { error } fails the call, { path } is where the bin resolves (null: missing). */
+function fakeProbe(answers) {
+  const calls = [];
+  const probe = async (distro, bins, onError) => {
+    calls.push({ distro, bins });
+    const a = answers[Math.min(calls.length - 1, answers.length - 1)];
+    if (a.error) { onError?.(a.error); return { [bins[0]]: null }; }
+    return { [bins[0]]: a.path };
+  };
+  return { probe, calls };
+}
+
+test('a WSL probe that fails is retried, then reported as an error, never as "not installed"', async () => {
+  const { checkBinInDistro } = wsl;
+  const failing = fakeProbe([{ error: 'WSL (Ubuntu) took too long to answer.' }]);
+  assert.deepEqual(await checkBinInDistro('ProbeA', 'claude', failing.probe), { found: false, error: 'WSL (Ubuntu) took too long to answer.' });
+  assert.equal(failing.calls.length, 2, 'one retry');
+
+  const flaky = fakeProbe([{ error: 'timed out' }, { path: '/home/u/.local/bin/claude' }]);
+  assert.deepEqual(await checkBinInDistro('ProbeB', 'claude', flaky.probe), { found: true });
+  assert.equal(flaky.calls.length, 2);
+
+  const missing = fakeProbe([{ path: null }]);
+  assert.deepEqual(await checkBinInDistro('ProbeC', 'claude', missing.probe), { found: false });
+  assert.equal(missing.calls.length, 1, 'a clean "not found" is not retried');
+});
+
+test('a bin found in a distro is trusted for a while, then asked again', async () => {
+  const { checkBinInDistro, BIN_FOUND_TTL_MS } = wsl;
+  let t = 5000;
+  const now = () => t;
+  const found = fakeProbe([{ path: '/usr/bin/codex' }]);
+  assert.deepEqual(await checkBinInDistro('ProbeD', 'codex', found.probe, now), { found: true });
+  t += BIN_FOUND_TTL_MS - 1;
+  assert.deepEqual(await checkBinInDistro('ProbeD', 'codex', found.probe, now), { found: true });
+  assert.equal(found.calls.length, 1, 'cached');
+  t += 1;
+  await checkBinInDistro('ProbeD', 'codex', found.probe, now);
+  assert.equal(found.calls.length, 2, 'asked again after the TTL');
+  // a miss is never cached: the user may install it right away
+  const gone = fakeProbe([{ path: null }]);
+  await checkBinInDistro('ProbeE', 'qwen', gone.probe, now);
+  await checkBinInDistro('ProbeE', 'qwen', gone.probe, now);
+  assert.equal(gone.calls.length, 2);
+});

@@ -93,7 +93,7 @@ import * as integrations from './integrations';
 import { applyMissionRequest, type MissionLike } from '../shared/missionRequests';
 import { cleanCustomBundles } from '../shared/roleBundles';
 import { Factories } from './factories';
-import { createWslOffice, describeWslError, distroHomeAsync, distroHomeUnc, fromLinuxPath, runInDistroAsync, listDistros, toLinuxPath, toWslUnc, mirroredNetworking, distroMirrored, parseWslPath, agentWslPlace, setWslFloorSource, probeInDistro, WSL_INSTALL, wslAgentTmpDir } from './wsl';
+import { createWslOffice, describeWslError, distroHomeAsync, distroHomeUnc, fromLinuxPath, runInDistroAsync, listDistros, toLinuxPath, toWslUnc, mirroredNetworking, distroMirrored, parseWslPath, agentWslPlace, setWslFloorSource, probeInDistro, checkBinInDistro, type BinCheck, WSL_INSTALL, wslAgentTmpDir } from './wsl';
 import { WslBridge } from './wslBridge';
 import { appImageRelaunch } from './appImageLauncher';
 import { McpServers } from './mcpServers';
@@ -8684,10 +8684,13 @@ async function processSpawnRequest(filePath: string, ctx: SpawnCtx = {}): Promis
   // On a WSL floor the worker runs inside the distro: look for the CLI there.
   const cwdWsl = process.platform === 'win32' ? parseWslPath(cwd) : null;
   if (cwdWsl) {
-    const there = bin.startsWith('/')
-      ? existsSync(toWslUnc(cwdWsl.distro, bin))
-      : !!(await probeInDistro(cwdWsl.distro, [bin]))[bin];
-    if (!there) return fail(`engine CLI "${bin}" is not installed inside WSL (${cwdWsl.distro})`);
+    // A probe WSL did not answer (busy under load, timed out) is not "not
+    // installed": checkBinInDistro retries once, then says it could not check.
+    const there: BinCheck = !bin.startsWith('/')
+      ? await checkBinInDistro(cwdWsl.distro, bin)
+      : existsSync(toWslUnc(cwdWsl.distro, bin)) ? { found: true } : { found: false };
+    if (!there.found && there.error) return fail(`could not check engine CLI "${bin}" inside WSL (${cwdWsl.distro}): ${there.error} — try again`);
+    if (!there.found) return fail(`engine CLI "${bin}" is not installed inside WSL (${cwdWsl.distro})`);
   } else if (!ptyManager.isCommandAvailable(bin)) return fail(`engine CLI "${bin}" is not installed`);
 
   const isolate = raw.isolate !== false; // default true
