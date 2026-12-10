@@ -274,19 +274,63 @@ export const WSL_INSTALL: Record<string, string> = {
   bubblewrap: 'sudo apt update && sudo apt install -y bubblewrap socat'
 };
 
+/** Prints $HOME on a line of its own: the login shell may print first
+ *  (a ~/.profile that echoes a greeting, without a newline even). */
+const HOME_SCRIPT = 'printf \'\\n%s\\n\' "$HOME"';
+
+/** $HOME out of HOME_SCRIPT's output: the last line that is an absolute
+ *  path, so whatever a noisy profile printed before it is skipped. */
+export function parseHomeOutput(out: string): string | null {
+  const lines = out.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('/'));
+  return lines.length ? lines[lines.length - 1].replace(/(.)\/+$/, '$1') : null;
+}
+
+/** Linux home per distro, once found. */
 const homes = new Map<string, string>();
+/** When finding a distro's home last failed: wsl.exe is not asked again for
+ *  HOME_RETRY_MS (a sync call freezes the UI), and is asked after that (a
+ *  failure must not stick for the whole session). */
+const homeFailedAt = new Map<string, number>();
+export const HOME_RETRY_MS = 60_000;
+
+/** The user's home in `distro` as a Linux path (cached), or null when WSL
+ *  did not answer. Sync: prefer distroHomeAsync where a promise will do. */
+export function distroHome(
+  distro: string,
+  run: (distro: string) => string = (d) => runInDistro(d, 'sh', ['-c', HOME_SCRIPT]),
+  now: number = Date.now()
+): string | null {
+  const cached = homes.get(distro);
+  if (cached) return cached;
+  const failed = homeFailedAt.get(distro);
+  if (failed !== undefined && now - failed < HOME_RETRY_MS) return null;
+  let home: string | null = null;
+  try { home = parseHomeOutput(run(distro)); } catch { home = null; }
+  return rememberHome(distro, home, now);
+}
+
+/** distroHome without blocking the main process. */
+export async function distroHomeAsync(
+  distro: string,
+  run: (distro: string) => Promise<string> = (d) => runInDistroAsync(d, 'sh', ['-c', HOME_SCRIPT])
+): Promise<string | null> {
+  const cached = homes.get(distro);
+  if (cached) return cached;
+  let home: string | null = null;
+  try { home = parseHomeOutput(await run(distro)); } catch { home = null; }
+  return rememberHome(distro, home, Date.now());
+}
+
+function rememberHome(distro: string, home: string | null, now: number): string | null {
+  if (home) { homes.set(distro, home); homeFailedAt.delete(distro); } else homeFailedAt.set(distro, now);
+  return home;
+}
+
 /** The user's home in `distro` as a Windows UNC path (cached), or null when
  *  WSL does not answer. */
 export function distroHomeUnc(distro: string): string | null {
-  const cached = homes.get(distro);
-  if (cached) return cached;
-  try {
-    const home = runInDistro(distro, 'sh', ['-c', 'printf %s "$HOME"']);
-    if (!home.startsWith('/')) return null;
-    const unc = toWslUnc(distro, home);
-    homes.set(distro, unc);
-    return unc;
-  } catch { return null; }
+  const home = distroHome(distro);
+  return home ? toWslUnc(distro, home) : null;
 }
 
 /** The stdin wslSecretRun reads its secrets from. */
@@ -405,16 +449,19 @@ export async function wslAgentTmpDir(distro: string): Promise<string | null> {
 
 /**
  * Create `~/offices/<name>` inside `distro` and return its Windows (UNC) path.
- * The name is reduced to a safe folder name.
+ * The name is reduced to a safe folder name. Async: wsl.exe may take seconds
+ * (or start the distro), and a sync call froze every window meanwhile.
  */
-export function createWslOffice(distro: string, name: string): { ok: boolean; path?: string; error?: string } {
+export async function createWslOffice(distro: string, name: string): Promise<{ ok: boolean; path?: string; error?: string }> {
   const folder = name.trim().replace(/[^A-Za-z0-9 ._-]+/g, '').replace(/\s+/g, '-').slice(0, 60);
   if (!folder || folder.startsWith('.')) return { ok: false, error: 'give the office a name' };
   try {
-    const home = runInDistro(distro, 'sh', ['-c', 'printf %s "$HOME"']);
-    if (!home.startsWith('/')) return { ok: false, error: `could not find your home folder in ${distro}` };
-    const linux = `${home}/offices/${folder}`;
-    runInDistro(distro, 'mkdir', ['-p', linux]);
+    // Asked here rather than through distroHomeAsync: a failure keeps its reason.
+    const home = homes.get(distro)
+      ?? rememberHome(distro, parseHomeOutput(await runInDistroAsync(distro, 'sh', ['-c', HOME_SCRIPT])), Date.now());
+    if (!home) return { ok: false, error: `could not find your home folder in ${distro}` };
+    const linux = `${home === '/' ? '' : home}/offices/${folder}`;
+    await runInDistroAsync(distro, 'mkdir', ['-p', linux]);
     return { ok: true, path: toWslUnc(distro, linux) };
   } catch (e) {
     return { ok: false, error: `${distro}: ${describeWslError(e, distro)}` };

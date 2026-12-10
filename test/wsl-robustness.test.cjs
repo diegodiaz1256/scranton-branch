@@ -60,3 +60,28 @@ test('wsl.exe stderr in UTF-16LE (localized) decodes to readable text', () => {
   const unknown = Object.assign(new Error('Command failed'), { code: 1, stderr: Buffer.from('Algo falló en la distribución\r\n', 'utf16le') });
   assert.match(describeWslError(unknown), /Algo falló en la distribución/);
 });
+
+test('the distro home survives a ~/.profile that prints', () => {
+  const { parseHomeOutput } = wsl;
+  assert.equal(parseHomeOutput('/home/u'), '/home/u');
+  assert.equal(parseHomeOutput('\n/home/u\n'), '/home/u');
+  assert.equal(parseHomeOutput('Bienvenido\n/home/u'), '/home/u');
+  assert.equal(parseHomeOutput('Bienvenido a Ubuntu /usr/share/doc\n\n/home/u\n'), '/home/u', 'the last absolute line wins');
+  assert.equal(parseHomeOutput('Bienvenido\r\n/home/u/\r\n'), '/home/u');
+  assert.equal(parseHomeOutput('Bienvenido'), null);
+  assert.equal(parseHomeOutput(''), null);
+});
+
+test('a failed home lookup is retried later, a found one is cached', () => {
+  const { distroHome, HOME_RETRY_MS } = wsl;
+  let calls = 0;
+  const failing = () => { calls++; throw new Error('timed out'); };
+  assert.equal(distroHome('TestDistroA', failing, 1000), null);
+  assert.equal(distroHome('TestDistroA', failing, 1000 + HOME_RETRY_MS - 1), null);
+  assert.equal(calls, 1, 'not asked again right away (a sync wsl.exe call freezes the UI)');
+  const noisy = () => { calls++; return 'Hola\n/home/u'; };
+  assert.equal(distroHome('TestDistroA', noisy, 1000 + HOME_RETRY_MS), '/home/u', 'asked again after the retry window');
+  assert.equal(distroHome('TestDistroA', failing, 1000 + 2 * HOME_RETRY_MS), '/home/u', 'cached once found');
+  assert.equal(calls, 2);
+  assert.equal(distroHome('TestDistroB', () => 'no home here', 0), null, 'output without a path is a failure, not /root');
+});

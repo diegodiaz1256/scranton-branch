@@ -93,7 +93,7 @@ import * as integrations from './integrations';
 import { applyMissionRequest, type MissionLike } from '../shared/missionRequests';
 import { cleanCustomBundles } from '../shared/roleBundles';
 import { Factories } from './factories';
-import { createWslOffice, describeWslError, distroHomeUnc, fromLinuxPath, runInDistroAsync, listDistros, toLinuxPath, toWslUnc, mirroredNetworking, distroMirrored, parseWslPath, agentWslPlace, setWslFloorSource, probeInDistro, WSL_INSTALL, wslAgentTmpDir } from './wsl';
+import { createWslOffice, describeWslError, distroHomeAsync, distroHomeUnc, fromLinuxPath, runInDistroAsync, listDistros, toLinuxPath, toWslUnc, mirroredNetworking, distroMirrored, parseWslPath, agentWslPlace, setWslFloorSource, probeInDistro, WSL_INSTALL, wslAgentTmpDir } from './wsl';
 import { WslBridge } from './wslBridge';
 import { appImageRelaunch } from './appImageLauncher';
 import { McpServers } from './mcpServers';
@@ -9243,6 +9243,8 @@ function bootstrapHiveServices(): void {
   freezes.time('boot: markLegacyTemps', () => markLegacyTemps()); // temps hired before the hiring was persisted
   freezes.time('boot: archiveOrphanedAgents', () => archiveOrphanedAgents()); // #57/#58: archive stale archived:false entries with no live PTY
   freezes.time('boot: hive.startRouter', () => hive.startRouter());
+  // A WSL floor's home, looked up without blocking before sync callers (hive.userHome) need it.
+  { const w = hive.wslRoot(); if (w) void distroHomeAsync(w.distro); }
   freezes.time('boot: startEphemeralWorkerWatcher', () => startEphemeralWorkerWatcher()); // poll HIVE_ROOT/spawn-requests → ephemeral workers
   // Phase 2: the loopback secret broker. Bind it BEFORE workers spawn so each spawn can
   // be granted a capability token + the broker URL in its env. Loopback-only, idempotent.
