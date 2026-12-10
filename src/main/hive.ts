@@ -253,6 +253,8 @@ export interface TempHiring {
   /** Epoch ms of the hiring: only a done authored after it counts. */
   spawnedAt: number;
   baseBranch: string;
+  /** The commit its worktree was cut from (ahead-of-base is counted from it). */
+  baseSha?: string;
   tokenCap?: number;
   objective?: string;
   slack?: { channel: string; thread_ts: string };
