@@ -83,18 +83,28 @@ test('the distro home survives a ~/.profile that prints', () => {
   assert.equal(parseHomeOutput(''), null);
 });
 
-test('a failed home lookup is retried later, a found one is cached', () => {
-  const { distroHome, HOME_RETRY_MS } = wsl;
+test('after a failed home lookup the sync path never blocks again; the retry runs in the background', async () => {
+  const { distroHome, distroHomeAsync, HOME_RETRY_MS } = wsl;
   let calls = 0;
+  const retries = [];
+  const retry = (d) => retries.push(d);
   const failing = () => { calls++; throw new Error('timed out'); };
-  assert.equal(distroHome('TestDistroA', failing, 1000), null);
-  assert.equal(distroHome('TestDistroA', failing, 1000 + HOME_RETRY_MS - 1), null);
-  assert.equal(calls, 1, 'not asked again right away (a sync wsl.exe call freezes the UI)');
-  const noisy = () => { calls++; return 'Hola\n/home/u'; };
-  assert.equal(distroHome('TestDistroA', noisy, 1000 + HOME_RETRY_MS), '/home/u', 'asked again after the retry window');
-  assert.equal(distroHome('TestDistroA', failing, 1000 + 2 * HOME_RETRY_MS), '/home/u', 'cached once found');
-  assert.equal(calls, 2);
-  assert.equal(distroHome('TestDistroB', () => 'no home here', 0), null, 'output without a path is a failure, not /root');
+  assert.equal(distroHome('TestDistroA', failing, 1000, retry), null);
+  assert.equal(distroHome('TestDistroA', failing, 1000 + HOME_RETRY_MS - 1, retry), null);
+  assert.deepEqual(retries, [], 'no retry inside the window');
+  assert.equal(distroHome('TestDistroA', failing, 1000 + 5 * HOME_RETRY_MS, retry), null);
+  assert.equal(calls, 1, 'the sync path asked wsl.exe once only');
+  assert.deepEqual(retries, ['TestDistroA'], 'after the window a background retry is started instead');
+  // the background retry (distroHomeAsync) finds it, through a noisy profile
+  let asyncCalls = 0;
+  const noisy = async () => { asyncCalls++; return 'Hola\n/home/u'; };
+  const [a, b] = await Promise.all([distroHomeAsync('TestDistroA', noisy), distroHomeAsync('TestDistroA', noisy)]);
+  assert.equal(a, '/home/u');
+  assert.equal(b, '/home/u');
+  assert.equal(asyncCalls, 1, 'concurrent lookups share one wsl.exe call');
+  assert.equal(distroHome('TestDistroA', failing, 0, retry), '/home/u', 'cached once found');
+  assert.equal(calls, 1);
+  assert.equal(distroHome('TestDistroB', () => 'no home here', 0, retry), null, 'output without a path is a failure, not /root');
 });
 
 /** A fake probeInDistro answering from a list, one entry per call:

@@ -362,38 +362,52 @@ export function parseHomeOutput(out: string): string | null {
 
 /** Linux home per distro, once found. */
 const homes = new Map<string, string>();
-/** When finding a distro's home last failed: wsl.exe is not asked again for
- *  HOME_RETRY_MS (a sync call freezes the UI), and is asked after that (a
- *  failure must not stick for the whole session). */
+/** When finding a distro's home last failed. After a failure the sync path
+ *  never calls wsl.exe again (a hung WSL froze the UI for its 30 s timeout on
+ *  every retry); a retry runs in the background (distroHomeAsync) once
+ *  HOME_RETRY_MS has passed, so a failure does not stick for the session. */
 const homeFailedAt = new Map<string, number>();
 export const HOME_RETRY_MS = 60_000;
+const homeInflight = new Map<string, Promise<string | null>>();
 
 /** The user's home in `distro` as a Linux path (cached), or null when WSL
- *  did not answer. Sync: prefer distroHomeAsync where a promise will do. */
+ *  did not answer. Sync, and blocks only on the first lookup: prefer
+ *  distroHomeAsync where a promise will do. */
 export function distroHome(
   distro: string,
   run: (distro: string) => string = (d) => runInDistro(d, 'sh', ['-c', HOME_SCRIPT]),
-  now: number = Date.now()
+  now: number = Date.now(),
+  retry: (distro: string) => void = (d) => { void distroHomeAsync(d); }
 ): string | null {
   const cached = homes.get(distro);
   if (cached) return cached;
   const failed = homeFailedAt.get(distro);
-  if (failed !== undefined && now - failed < HOME_RETRY_MS) return null;
+  if (failed !== undefined) {
+    if (now - failed >= HOME_RETRY_MS) retry(distro);
+    return null;
+  }
   let home: string | null = null;
   try { home = parseHomeOutput(run(distro)); } catch { home = null; }
   return rememberHome(distro, home, now);
 }
 
-/** distroHome without blocking the main process. */
-export async function distroHomeAsync(
+/** distroHome without blocking the main process. One lookup per distro at a
+ *  time: callers while it runs share its answer. */
+export function distroHomeAsync(
   distro: string,
   run: (distro: string) => Promise<string> = (d) => runInDistroAsync(d, 'sh', ['-c', HOME_SCRIPT])
 ): Promise<string | null> {
   const cached = homes.get(distro);
-  if (cached) return cached;
-  let home: string | null = null;
-  try { home = parseHomeOutput(await run(distro)); } catch { home = null; }
-  return rememberHome(distro, home, Date.now());
+  if (cached) return Promise.resolve(cached);
+  const running = homeInflight.get(distro);
+  if (running) return running;
+  const p = (async () => {
+    let home: string | null = null;
+    try { home = parseHomeOutput(await run(distro)); } catch { home = null; }
+    return rememberHome(distro, home, Date.now());
+  })().finally(() => homeInflight.delete(distro));
+  homeInflight.set(distro, p);
+  return p;
 }
 
 function rememberHome(distro: string, home: string | null, now: number): string | null {
