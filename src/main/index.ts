@@ -3533,6 +3533,10 @@ const workSwitch = new WorkSwitchClearer({
       .sort((a, b) => b.m - a.m)
       .map((x) => hive.forAgent(join(dir, x.n)));
   },
+  // Message ids sort in send order, so the names do too.
+  pendingInbox: (id) => {
+    try { return readdirSync(join(hive.agentFolder(id), 'inbox')).filter((n) => n.endsWith('.json')).sort(); } catch { return null; }
+  },
   enqueue: (agentId, text) => { try { liveWebContents()?.send('workSwitch:queue', { agentId, text, op: 'enqueue' }); } catch { /* window gone */ } },
   withdraw: (agentId, text) => { try { liveWebContents()?.send('workSwitch:queue', { agentId, text, op: 'withdraw' }); } catch { /* window gone */ } },
   holdNudges: (agentId, on) => { try { liveWebContents()?.send('workSwitch:queue', { agentId, text: '', op: on ? 'hold' : 'release' }); } catch { /* window gone */ } },

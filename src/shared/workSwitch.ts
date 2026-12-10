@@ -125,7 +125,7 @@ export function handoffPrompt(handoffPath: string, fromTitle: string, toTitle: s
   return [
     `${WORK_SWITCH_HEAD} You are moving from "${fromTitle}" to "${toTitle}", and your context will be cleared so the new work starts fresh.`,
     `Before that, overwrite ${handoffPath} with a short handoff note (under 40 lines, Markdown): what you were doing, where it stands, next steps, open questions, and the files you touched.`,
-    'Write only the note in this turn: do not start the new work and do not move mail out of your inbox. The app clears your context once the note is written, and your next session starts from it.'
+    'Write only the note in this turn: do not start the new work and do not move mail out of your inbox. Leave the inbox out of the note: the app lists what is in it for your next session. The app clears your context once the note is written, and your next session starts from it.'
   ].join(' ');
 }
 
@@ -138,11 +138,23 @@ export function resumePrompt(opts: {
   standingPath?: string;
   /** Mail the agent filed while switching (it may hold the new work order). */
   recentlyFiled?: string[];
+  /** The message files in the inbox right now, oldest first, as the app read
+   *  the folder. Undefined when it could not be read. */
+  pendingInbox?: string[];
 }): string {
   const parts = [`${WORK_SWITCH_HEAD} Your context was cleared because you moved to new work ("${opts.toTitle}").`];
   if (opts.standingPath) parts.push(`First read ${opts.standingPath}: your standing instructions for this office.`);
   parts.push(`Read ${opts.handoffPath}: your own note from the previous session.`);
-  parts.push(`Then read your inbox (${opts.inboxPath}) and carry on with your current task.`);
+  parts.push(`Then read your inbox (${opts.inboxPath}, oldest first; list it with \`ls\`) and carry on with your current task.`);
+  // The app's own reading of the folder, not the note's: a note once said
+  // "inbox empty" while files were still there (Glob/Grep do not list it).
+  if (opts.pendingInbox) {
+    const shown = opts.pendingInbox.slice(0, 12);
+    const more = opts.pendingInbox.length > shown.length ? ` and ${opts.pendingInbox.length - shown.length} more` : '';
+    parts.push(opts.pendingInbox.length
+      ? `When your context was cleared the app found ${opts.pendingInbox.length} unread message(s) in your inbox, oldest first: ${shown.join(', ')}${more}. Trust this over anything the note says about the inbox.`
+      : 'When your context was cleared the app found your inbox empty.');
+  }
   const filed = (opts.recentlyFiled ?? []).slice(0, 8);
   if (filed.length) parts.push(`Mail you filed just before the switch, which may hold that task's work order: ${filed.join(', ')}.`);
   return parts.join(' ');
