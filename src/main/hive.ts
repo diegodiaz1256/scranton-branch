@@ -395,6 +395,26 @@ export function nextMessageId(now = Date.now()): string {
   return `${stamp(ms)}-${idSeq.toString(36).padStart(4, '0')}-${shortRand()}`;
 }
 
+/** A roster time for the oldest unread message: local "HH:MM" today, else
+ *  "YYYY-MM-DD HH:MM". */
+export function unreadSinceLabel(ms: number, now = Date.now()): string {
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, '0');
+  const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+  return d.toDateString() === new Date(now).toDateString()
+    ? hm
+    : `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${hm}`;
+}
+
+/** When a router-minted message id (or its file name) was minted, epoch ms;
+ *  null for a name that does not start with the stamp. */
+export function messageIdTime(name: string): number | null {
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z/.exec(name);
+  if (!m) return null;
+  const t = Date.parse(`${m[1]}T${m[2]}:${m[3]}:${m[4]}.${m[5]}Z`);
+  return Number.isFinite(t) ? t : null;
+}
+
 /**
  * Outbox files in the order they were written: by modification time, then by
  * name (an agent that writes several in one go usually numbers them). readdir
@@ -3694,14 +3714,19 @@ export class HiveManager {
   async inboxBacklogAsync(id: string): Promise<number> {
     try { return (await readdirAsync(join(this.agentDir(id), 'inbox'))).filter((f) => f.endsWith('.json')).length; } catch { return 0; }
   }
-  /** The undrained inbox count plus when the oldest of it arrived (its file
-   *  time, epoch ms; null when the inbox is empty). A high count alone does
-   *  not say whether the agent is behind or merely busy for a minute. */
+  /** The undrained inbox count plus when the oldest of it arrived (epoch ms;
+   *  null when the inbox is empty). A high count alone does not say whether the
+   *  agent is behind or merely busy for a minute. The time comes from the id the
+   *  router minted (main's clock, no stat); only a file whose name carries no
+   *  such stamp is stat'ed, and a WSL floor's file times can drift. */
   async inboxStatsAsync(id: string): Promise<{ count: number; oldestMs: number | null }> {
     const dir = join(this.agentDir(id), 'inbox');
     let files: string[];
     try { files = (await readdirAsync(dir)).filter((f) => f.endsWith('.json')); } catch { return { count: 0, oldestMs: null }; }
-    const times = await Promise.all(files.map((f) => statAsync(join(dir, f)).then((s) => s.mtimeMs, () => null)));
+    const times = await Promise.all(files.map((f) => {
+      const minted = messageIdTime(f);
+      return minted !== null ? minted : statAsync(join(dir, f)).then((s) => s.mtimeMs, () => null);
+    }));
     const known = times.filter((t): t is number => typeof t === 'number');
     return { count: files.length, oldestMs: known.length ? Math.min(...known) : null };
   }
@@ -4434,10 +4459,12 @@ export class HiveManager {
         // null = its engine has reported no usage (yet), which is not "spent nothing".
         if (a.tokens === null && a.usd === null) bits.push('usage not reported');
         if (a.inboxBacklog) {
-          // How long the oldest of it has waited: a count alone cannot tell an
-          // agent that is behind from one that got mail a minute ago.
+          // Since when the oldest of it has waited: a count alone cannot tell an
+          // agent that is behind from one that got mail a minute ago. An
+          // absolute time, so the line (and its signature) changes only when
+          // the backlog does, never just because a minute passed.
           const since = Date.parse(a.inboxUnreadSince ?? '');
-          bits.push(Number.isFinite(since) ? `inbox ${a.inboxBacklog}, oldest ${ago(Math.max(0, Math.round((Date.now() - since) / 1000)))}` : `inbox ${a.inboxBacklog}`);
+          bits.push(Number.isFinite(since) ? `inbox ${a.inboxBacklog}, unread since ${unreadSinceLabel(since)}` : `inbox ${a.inboxBacklog}`);
         }
         if (a.breaker && a.breaker !== 'ok' && a.breaker !== 'none') bits.push(`breaker ${a.breaker}`);
         if (a.isGod) bits.push('you');
