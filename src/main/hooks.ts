@@ -31,30 +31,6 @@ import { callWrittenFiles, guardToolCall } from '../shared/toolGuard';
 import { HOOK_MAX_FRAME_BYTES } from '../shared/hookOffline';
 import { homedir } from 'node:os';
 
-/** Pipe instances the Windows hook server keeps waiting for clients. libuv's
- *  default is 4: with many agents (and the WSL bridge) calling at once, a
- *  fifth client found every instance taken and failed or waited. */
-export const HOOK_PIPE_INSTANCES = 64;
-
-/**
- * server.listen(sock), with HOOK_PIPE_INSTANCES pending instances on Windows.
- * Node reads NODE_PENDING_PIPE_INSTANCES when it creates a pipe server's
- * handle, inside listen() (lib/net.js createServerHandle); there is no listen
- * option for it. It is set only around that call, so agents and other
- * children never inherit it.
- */
-export function listenHookServer(server: Pick<Server, 'listen'>, sock: string, platform: NodeJS.Platform = process.platform): void {
-  if (platform !== 'win32') { server.listen(sock); return; }
-  const prev = process.env.NODE_PENDING_PIPE_INSTANCES;
-  process.env.NODE_PENDING_PIPE_INSTANCES = String(HOOK_PIPE_INSTANCES);
-  try {
-    server.listen(sock);
-  } finally {
-    if (prev === undefined) delete process.env.NODE_PENDING_PIPE_INSTANCES;
-    else process.env.NODE_PENDING_PIPE_INSTANCES = prev;
-  }
-}
-
 /** Maximum JSON payload bytes in one newline-delimited hook frame. */
 const MAX_HOOK_FRAME_BYTES = HOOK_MAX_FRAME_BYTES; // the shims skip asking with a larger one (hookOffline.ts)
 
@@ -310,7 +286,7 @@ export class HookServer {
       // which file is ours right here, before anything else can run: a caller
       // that looks straight after start() sees the server, and a file that
       // replaces ours later can never be mistaken for it.
-      listenHookServer(server, sock);
+      server.listen(sock);
       this.server = server;
       this.mark = process.platform === 'win32' ? null : markOf(sock);
       this.bound = { path: sock, since: Date.now() };
