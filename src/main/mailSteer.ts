@@ -39,30 +39,44 @@ export function mailSteerText(mail: ReadonlyArray<NudgeMail>): string {
 /** Hook events that show an agent inside a turn, and ones that end it. */
 const TURN_START = new Set(['UserPromptSubmit', 'PreToolUse', 'PostToolUse']);
 const TURN_END = new Set(['Stop', 'SessionStart', 'SessionEnd']);
+/** A turn with no hook for this long is taken as over (a long tool call still
+ *  fits: a build or test run rarely goes this long without a hook). */
+export const TURN_STALE_MS = 30 * 60_000;
 
 export class MailSteer {
   /** Per agent, the mail its pending note names (`hint`: the sender's own label). */
   private pending = new Map<string, Array<NudgeMail & { hint?: string }>>();
-  private inTurn = new Set<string>();
+  /** Agent -> time of its last in-turn hook. */
+  private inTurn = new Map<string, number>();
 
-  constructor(private lane: SteerLane) {}
+  constructor(private lane: SteerLane, private now: () => number = Date.now) {}
 
   /** Every hook boundary (HookServer's onEvent): tracks who is mid-turn. An
-   *  engine without hooks never reads as mid-turn; it could not take a steer. */
-  noteHook(agentId: string | undefined, event: string): void {
+   *  engine without hooks never reads as mid-turn; it could not take a steer.
+   *  `source` is SessionStart's: a compaction starts a session inside the same
+   *  turn, so it ends nothing. */
+  noteHook(agentId: string | undefined, event: string, source?: string): void {
     if (!agentId) return;
-    if (TURN_START.has(event)) this.inTurn.add(agentId);
+    if (TURN_START.has(event)) this.inTurn.set(agentId, this.now());
+    else if (event === 'SessionStart' && source === 'compact') return;
     else if (TURN_END.has(event)) { this.inTurn.delete(agentId); this.onTurnEnd(agentId); }
   }
 
+  /** Mid-turn: an in-turn hook came in the last TURN_STALE_MS. An interrupt
+   *  (Esc) fires no Stop, so without the window an agent sitting at its prompt
+   *  would read as busy forever and its mail would wait for its next prompt. */
   isMidTurn(agentId: string): boolean {
-    return this.inTurn.has(agentId);
+    const at = this.inTurn.get(agentId);
+    if (at === undefined) return false;
+    if (this.now() - at < TURN_STALE_MS) return true;
+    this.inTurn.delete(agentId);
+    return false;
   }
 
   /** A message was delivered to these agents' inboxes. */
   onDelivered(msg: NudgeMail & { from?: string; agent_id_hint?: string }, delivered: readonly string[]): void {
     for (const t of delivered) {
-      if (!t || t === msg.from || !this.inTurn.has(t)) continue;
+      if (!t || t === msg.from || !this.isMidTurn(t)) continue;
       // The last note was delivered (or taken back): start a fresh list.
       let list = this.lane.hasSteer(t, MAIL_STEER_KEY) ? (this.pending.get(t) ?? []) : [];
       // A message it replaces (by router id or the sender's own label) was

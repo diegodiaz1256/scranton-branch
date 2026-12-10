@@ -479,9 +479,9 @@ const hookServer = new HookServer(
   control,
   breaker,
   standingGoalFromRoster,
-  (agentId, event, message) => {
+  (agentId, event, message, source) => {
     workerWake.noteHook(agentId, event, message);
-    mailSteer.noteHook(agentId, event);
+    mailSteer.noteHook(agentId, event, source);
   }
 );
 // Subagents agents start (Task/Agent tool), for Temps.

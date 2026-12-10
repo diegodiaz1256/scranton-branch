@@ -12,7 +12,7 @@ const assert = require('node:assert/strict');
 const loadTs = require('./load-ts.cjs');
 
 const { ControlRegistry } = loadTs('src/main/control.ts');
-const { MailSteer, MAIL_STEER_KEY, mailSteerText } = loadTs('src/main/mailSteer.ts');
+const { MailSteer, MAIL_STEER_KEY, TURN_STALE_MS, mailSteerText } = loadTs('src/main/mailSteer.ts');
 
 const mail = (id, subject, from = 'god-1') => ({ id, from, act: 'request', subject, created_at: '2026-12-10T10:00:00.000Z' });
 
@@ -86,6 +86,28 @@ test('a superseding message replaces the one it names in a pending note', () => 
   assert.doesNotMatch(text, /"do X"/);
   assert.match(text, /"other"/);
   assert.match(text, /"cancel X" · [^;]*supersedes order-1/);
+});
+
+test('a compaction mid-turn keeps the note; an interrupted turn goes stale', () => {
+  let now = 1_000_000;
+  const control = new ControlRegistry();
+  const steer = new MailSteer(control, () => now);
+  steer.noteHook('w1', 'PostToolUse');
+  steer.onDelivered(mail('m-1', 'x'), ['w1']);
+  steer.noteHook('w1', 'SessionStart', 'compact');
+  assert.equal(control.hasSteer('w1', MAIL_STEER_KEY), true, 'compaction is not the end of the turn');
+  assert.equal(steer.isMidTurn('w1'), true);
+  steer.noteHook('w1', 'SessionStart', 'startup');
+  assert.equal(steer.isMidTurn('w1'), false);
+
+  // Esc interrupts a turn without a Stop: after the window, no longer mid-turn.
+  steer.noteHook('w2', 'PreToolUse');
+  now += TURN_STALE_MS - 1;
+  assert.equal(steer.isMidTurn('w2'), true);
+  now += 2;
+  assert.equal(steer.isMidTurn('w2'), false);
+  steer.onDelivered(mail('m-2', 'y'), ['w2']);
+  assert.equal(control.snapshot('w2').pendingSteers, 0);
 });
 
 test('the note text is one line and caps the list', () => {
