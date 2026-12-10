@@ -34,3 +34,13 @@ test('only orphans the roster never knew, still archived and reopenable, become 
 test('an agent not archived at this boot is never surfaced', () => {
   assert.deepEqual(orphanedAgentCards(reg, [], new Set()), []);
 });
+
+test('an orphan running in one of the app\'s worktrees is reopened in it', () => {
+  const regWt = {
+    a: { name: 'A', cwd: 'C:\\Users\\me\\hive\\worktrees\\a-1', archived: true },
+    b: { name: 'B', cwd: 'C:\\code\\repo', archived: true }
+  };
+  const cards = orphanedAgentCards(regWt, ['a', 'b'], new Set(), 'C:/Users/me/hive/worktrees');
+  assert.equal(cards[0].worktreePath, regWt.a.cwd);
+  assert.equal(cards[1].worktreePath, undefined);
+});

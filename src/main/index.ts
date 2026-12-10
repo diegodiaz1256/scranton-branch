@@ -4339,7 +4339,10 @@ function findCodexHomeForSession(sessionId: string, siblingsRoot: string): strin
 type AgentSpawnOptions = SpawnOptions & { hive?: AgentMeta; temp?: boolean; isolate?: boolean; resume?: boolean; requireResume?: boolean; resumeSessionId?: string; provider?: AgentProvider; noAutoInstall?: boolean; reopen?: boolean;
   /** What an isolated worktree is cut from, when the caller already resolved
    *  it (processSpawnRequest): main-only, never taken from the renderer. */
-  baseRef?: WorktreeBase };
+  baseRef?: WorktreeBase;
+  /** Renderer: if the start outlives the watchdog, send its card (or its
+   *  failure) when it settles; the caller kept the card it built. */
+  adoptLate?: boolean };
 
 /** Map a `ptyManager.spawn` failure string to the closed `agent_spawn_failed.reason`
  *  enum (analytics.ts). The two known strings come from PtyManager.spawn; anything
@@ -4359,9 +4362,21 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
   // Main-only: a worktree base goes to git as an argument, so never take one
   // from the renderer.
   delete opts.baseRef;
+  const adoptLate = opts.adoptLate === true;
+  delete opts.adoptLate;
   // Record the spawning window as the PTY's owner so its output routes ONLY back
   // to that floor, then run the shared spawn core.
   const owner = BrowserWindow.fromWebContents(evt.sender)?.webContents ?? null;
+  // The same terminal asked for twice: a start still in flight (the renderer
+  // gave up waiting on the watchdog below) or one already running. Running the
+  // core again would re-provision it; answer from what is there instead, before
+  // anything below touches the registry.
+  if (spawnsInFlight.has(opts.id)) {
+    return { ok: false, pending: true, error: 'it is still starting' };
+  }
+  if (ptyManager.list().some((p) => p.id === opts.id)) {
+    return { ok: false, error: `pty already exists for id ${opts.id}` };
+  }
   // A temp the orchestrator hired outlives an app restart as a temp (its hiring
   // is in the registry). Restore team used to bring it back as a regular agent
   // that nothing ever released: a finished temp sat on the roster for 3 days.
@@ -4385,30 +4400,26 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
     hive.setTemp(tempId, null);
     temp = undefined;
   }
-  // The same terminal asked for twice: a start still in flight (the renderer
-  // gave up waiting on the watchdog below) or one already running. Running the
-  // core again would re-provision it; answer from what is there instead.
-  if (spawnsInFlight.has(opts.id)) {
-    return { ok: false, pending: true, error: 'it is still starting' };
-  }
-  if (ptyManager.list().some((p) => p.id === opts.id)) {
-    return { ok: false, error: `pty already exists for id ${opts.id}` };
-  }
   // A start that never finishes used to leave the UI waiting forever (the
   // orchestrator never appeared, and nothing said why). Stop waiting after 90 s
   // with the step it is on, but the start itself keeps going: it has already
   // written the registry and may yet open the terminal. So the answer is
   // `pending`, not a failure (a failure invited a retry, which hired the same
   // agent twice), and a start that finishes late is adopted below.
+  // Armed when this start gets its turn (spawnGate.ts), not when it is queued:
+  // a team restored in parallel waits in line, and that wait is not a stall.
   let timer: NodeJS.Timeout | undefined;
   let timedOut = false;
+  let armWatchdog = (): void => { /* replaced below */ };
   const watchdog = new Promise<{ ok: false; error: string; pending: true }>((resolve) => {
-    timer = setTimeout(() => {
-      timedOut = true;
-      const at = spawnSteps.get(opts.id) ?? 'starting';
-      console.error(`[spawn ${opts.id}] still not started after 90 s (at: ${at})`);
-      resolve({ ok: false, pending: true, error: `it is still starting after 90 s (at: ${at})` });
-    }, 90_000);
+    armWatchdog = () => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        const at = spawnSteps.get(opts.id) ?? 'starting';
+        console.error(`[spawn ${opts.id}] still not started after 90 s (at: ${at})`);
+        resolve({ ok: false, pending: true, error: `it is still starting after 90 s (at: ${at})` });
+      }, 90_000);
+    };
   });
   // A temp given another agent's access gets it again from that agent, as it
   // is NOW: never more than its parent, even if the human narrowed the parent
@@ -4416,7 +4427,7 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
   if (tempId && temp?.accessFrom) applyTempAccess(temp.accessFrom, tempId);
   spawnsInFlight.add(opts.id);
   // One at a time (spawnGate.ts): a team coming up no longer freezes the app.
-  const core = spawnTurn(() => spawnAgentCore(opts, owner))
+  const core = spawnTurn(() => { armWatchdog(); return spawnAgentCore(opts, owner); })
     .catch((e: unknown) => ({ ok: false as const, error: String(e) }))
     .then((res) => {
       if (res.ok && tempId && temp && !liveWorkers.has(tempId)) {
@@ -4429,7 +4440,7 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
         });
         console.log(`[worker] restored temp ${tempId} is tracked again (pty ${opts.id})`);
       }
-      if (res.ok && tempId && temp && res.resumed !== true) redeliverTempOrder(tempId, temp);
+      if (res.ok && tempId && temp && res.resumed !== true ) redeliverTempOrder(tempId, temp);
       return res;
     })
     .then((res) => {
@@ -4443,17 +4454,24 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
   try {
     const res = await Promise.race([core, watchdog]);
     if (timedOut && !res.ok) {
-      // The renderer stopped waiting. If the start does finish, hand it the
-      // card the same way a main-initiated spawn does, so the agent shows up
-      // (and in Manager) instead of running unseen until the next restart
-      // archives it.
+      // The renderer stopped waiting. A caller that said it would adopt a late
+      // start (adoptLate: it kept the card it built) gets the outcome: the card
+      // when the start finishes, so the agent shows up (and in Manager) instead
+      // of running unseen until the next restart archives it, or the failure,
+      // so it can drop what it kept and say so. Other callers are not sent a
+      // card: a generic one would replace their richer entry.
       void core.then((late) => {
+        const wc = owner && !owner.isDestroyed() ? owner : liveWebContents();
         if (!late.ok) {
           console.error(`[spawn ${opts.id}] late start failed: ${late.error ?? 'unknown error'}`);
+          if (adoptLate && opts.hive) {
+            try { wc?.send('hive:spawnLateFailed', { id: opts.hive.id, ptyId: opts.id, error: late.error ?? 'unknown error' }); } catch { /* window torn down */ }
+            breakerToast(`${opts.hive.name} did not start`, late.error ?? 'The start failed after the app stopped waiting for it.', opts.hive.id);
+          }
           return;
         }
-        console.log(`[spawn ${opts.id}] started after the watchdog; adopting it on the floor`);
-        if (!opts.hive) return;
+        console.log(`[spawn ${opts.id}] started after the watchdog${adoptLate ? '; adopting it on the floor' : ''}`);
+        if (!adoptLate || !opts.hive) return;
         const card: AgentSpawnCard = {
           id: opts.hive.id,
           ptyId: opts.id,
@@ -4462,9 +4480,10 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
           cwd: late.cwd ?? opts.cwd,
           command: opts.command,
           role: opts.hive.role,
-          worktreePath: late.worktreePath
+          worktreePath: late.worktreePath,
+          ...(opts.hive.isGod ? { isGod: true } : {}),
+          ...(opts.hive.isAssistant ? { isAssistant: true } : {})
         };
-        const wc = owner && !owner.isDestroyed() ? owner : liveWebContents();
         try { wc?.send('hive:agentSpawned', card); } catch { /* window torn down */ }
       });
     }
@@ -4524,7 +4543,7 @@ function settleRestart(ptyId: string, ok: boolean): void {
 interface AgentSpawnCard {
   id: string; ptyId?: string; name: string; provider?: string; cwd: string;
   command?: string; role?: string; worktreePath?: string;
-  character?: string; accent?: string;
+  character?: string; accent?: string; isGod?: boolean; isAssistant?: boolean;
 }
 
 /** The step each agent start is on, for the watchdog and the log. */

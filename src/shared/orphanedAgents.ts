@@ -16,6 +16,17 @@ export interface OrphanedAgentCard {
   provider?: string;
   cwd: string;
   role?: string;
+  /** Set when `cwd` is one of the app's isolated worktrees, so Reopen
+   *  re-enters it instead of treating it as a plain folder. */
+  worktreePath?: string;
+}
+
+/** True when `p` is inside `root` (either slash, case-insensitive: the app's
+ *  worktrees live under its own home, so a false match is not a concern). */
+function under(p: string, root: string): boolean {
+  const n = (x: string): string => x.replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase();
+  const r = n(root);
+  return !!r && n(p).startsWith(`${r}/`);
 }
 
 /** The registry fields this reads (a subset of RegistryAgent in main/hive.ts). */
@@ -36,11 +47,13 @@ export interface OrphanRegistryEntry {
  * @param agents  the registry's agents, by id
  * @param orphaned the ids archived at this boot because no terminal owned them
  * @param known   ids already on the renderer's roster (active, archived or restorable)
+ * @param worktreesRoot where the app makes isolated worktrees (<harnessHome>/worktrees)
  */
 export function orphanedAgentCards(
   agents: Record<string, OrphanRegistryEntry>,
   orphaned: readonly string[],
-  known: ReadonlySet<string>
+  known: ReadonlySet<string>,
+  worktreesRoot?: string
 ): OrphanedAgentCard[] {
   const out: OrphanedAgentCard[] = [];
   for (const id of orphaned) {
@@ -56,7 +69,8 @@ export function orphanedAgentCards(
       name: typeof a.name === 'string' && a.name.trim() ? a.name : id,
       ...(typeof a.provider === 'string' ? { provider: a.provider } : {}),
       cwd: a.cwd,
-      ...(typeof a.role === 'string' && a.role.trim() ? { role: a.role } : {})
+      ...(typeof a.role === 'string' && a.role.trim() ? { role: a.role } : {}),
+      ...(worktreesRoot && under(a.cwd, worktreesRoot) ? { worktreePath: a.cwd } : {})
     });
   }
   return out;

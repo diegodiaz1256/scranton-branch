@@ -105,7 +105,7 @@ export interface AgentSpawnCard {
    *  hire adopted after its start outlived the spawn watchdog). */
   id: string; ptyId?: string; name: string; provider?: string; cwd: string;
   command?: string; role?: string; worktreePath?: string;
-  character?: string; accent?: string;
+  character?: string; accent?: string; isGod?: boolean; isAssistant?: boolean;
 }
 export type IntegrationRecordView = Omit<IntegrationRecord, 'secretRef'> & { hasSecret: boolean };
 /** One keyed MCP server as Manager → Connections shows it (mirrors main/connections.ts). */
@@ -335,6 +335,10 @@ export interface SpawnPtyOptions {
   /** The human reopened this agent by hand. A temp whose job is done is then
    *  kept as a regular agent; without it (Restore team) it stays archived. */
   reopen?: boolean;
+  /** The caller kept the card it built (pendingSpawns): if the start outlives
+   *  main's watchdog (`pending`), main sends hive:agentSpawned when it finishes
+   *  or hive:spawnLateFailed when it fails. */
+  adoptLate?: boolean;
 }
 
 export interface PtyExit { exitCode: number; signal?: number | undefined }
@@ -1193,6 +1197,12 @@ const api = {
     const listener = (_e: IpcRendererEvent, payload: Parameters<typeof cb>[0]) => cb(payload);
     ipcRenderer.on('hive:agentSpawned', listener);
     return () => ipcRenderer.removeListener('hive:agentSpawned', listener);
+  },
+  /** A start that outlived the spawn watchdog (adoptLate) failed after all. */
+  onHiveSpawnLateFailed: (cb: (e: { id: string; ptyId: string; error: string }) => void): (() => void) => {
+    const listener = (_e: IpcRendererEvent, payload: { id: string; ptyId: string; error: string }) => cb(payload);
+    ipcRenderer.on('hive:spawnLateFailed', listener);
+    return () => ipcRenderer.removeListener('hive:spawnLateFailed', listener);
   },
   /** A MAIN-initiated agent kill/archive (e.g. a voice kill via rt-5) — the renderer
    *  archives the floor card since it didn't initiate the kill itself. */

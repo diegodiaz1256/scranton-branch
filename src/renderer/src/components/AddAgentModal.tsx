@@ -443,7 +443,10 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
         role: description.trim() || undefined,
         // A hire manifest may carry validated capability tags (routing hints).
         capabilities: hireMeta?.capabilities
-      }
+      },
+      // If the start outlives main's watchdog, main cards it (the one kept below)
+      // when it is up instead of leaving it to run unseen.
+      adoptLate: true
     });
     type SpawnAnswer = { cwd?: string; worktreePath?: string; resumeNotFound?: boolean; seedPrompt?: string };
     // With git isolation the agent RUNS in its own worktree, but its PROJECT is
@@ -493,11 +496,16 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
       setBusy(false);
       setNotice(tr('addAgent.stillStarting', { name: name.trim() }));
       if (spawnRes.pending) {
-        stagePendingSpawn(buildAgent(spawnRes));
+        stagePendingSpawn(buildAgent(spawnRes), { undoTokenCap: !!hireMeta?.tokenCap });
         if (hireMeta?.tokenCap) {
           try { onConfigChange?.(await window.cth.setAgentTokenCap(id, hireMeta.tokenCap)); } catch { /* best-effort */ }
         }
       }
+      // This hire is decided: take it off the review queue (marks a
+      // research/hires/ manifest reviewed). Left at the head, closing the modal
+      // deferred it back to research/hires/, the next offer opened a new review
+      // with a new id, and the same agent was hired twice.
+      if (pendingHire) advanceHireReview();
       return;
     }
     if (!spawnRes.ok) {
