@@ -26,6 +26,17 @@ test('a distro name is not a prefix of another distro', () => {
   assert.equal(linuxizeText('"\\\\wsl.localhost\\Ubuntu-22.04\\home\\u x"', 'Ubuntu'), '"\\\\wsl.localhost\\Ubuntu-22.04\\home\\u x"');
   assert.equal(linuxizeText('cd \\\\wsl.localhost\\Ubuntu-22.04\\home\\u', 'Ubuntu-22.04'), 'cd /home/u');
   assert.equal(linuxizeText('root \\\\wsl.localhost\\Ubuntu', 'Ubuntu'), 'root /');
+  assert.equal(linuxizeText('x \\\\wsl.localhost\\Ubuntu_2\\a', 'Ubuntu'), 'x \\\\wsl.localhost\\Ubuntu_2\\a');
+  assert.equal(linuxizeText('x \\\\wsl.localhost\\Ubuntu.old\\a', 'Ubuntu'), 'x \\\\wsl.localhost\\Ubuntu.old\\a');
+});
+
+test('a distro root followed by punctuation is still translated', () => {
+  const { linuxizeText } = wsl;
+  assert.equal(linuxizeText('(\\\\wsl.localhost\\Ubuntu).', 'Ubuntu'), '(/).');
+  assert.equal(linuxizeText('at \\\\wsl.localhost\\Ubuntu.', 'Ubuntu'), 'at /.');
+  assert.equal(linuxizeText('at \\\\wsl.localhost\\Ubuntu, then', 'Ubuntu'), 'at /, then');
+  assert.equal(linuxizeText('roots: \\\\wsl$\\Ubuntu; \\\\wsl$\\Ubuntu:', 'Ubuntu'), 'roots: /; /:');
+  assert.equal(linuxizeText('at \\\\wsl.localhost\\Ubuntu-22.04.', 'Ubuntu-22.04'), 'at /.');
 });
 
 test('an env value that is one UNC or drive path keeps its spaces', () => {

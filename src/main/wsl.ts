@@ -103,8 +103,10 @@ export function fromLinuxPath(p: string, distro: string, home?: () => string | n
  *  quoted drive path may hold spaces ("C:\Program Files\…"); an unquoted one
  *  ends at the first space. The same holds for a UNC path of `distro`. */
 export function linuxizeText(text: string, distro: string): string {
-  // The distro name must end there: distro `Ubuntu` is not `Ubuntu-22.04`.
-  const unc = `[\\\\/]{2}(?:wsl\\.localhost|wsl\\$)[\\\\/]${distro.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[\\\\/\\s"'\`<>|]|$)`;
+  // The distro name must end there: distro `Ubuntu` is not `Ubuntu-22.04`
+  // (no name character, nor a dot followed by one, may come next), while
+  // punctuation after it is fine: "(\\wsl.localhost\Ubuntu)." or "…\Ubuntu, then".
+  const unc = `[\\\\/]{2}(?:wsl\\.localhost|wsl\\$)[\\\\/]${distro.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-])`;
   const quoted = new RegExp(`(["'\`])${unc}((?:[\\\\/][^"'\`\\r\\n]*)?)\\1`, 'gi');
   const re = new RegExp(`${unc}((?:[\\\\/][^\\s"'\`<>|]*)?)`, 'gi');
   const linux = (rest: string): string => (rest ? rest.replace(/\\/g, '/') : '/');
