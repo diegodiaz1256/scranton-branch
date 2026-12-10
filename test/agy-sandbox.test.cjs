@@ -60,10 +60,11 @@ test('an agy agent is wrapped where bubblewrap runs, with Claude\'s writable set
   assert.equal(inj.osSandbox, 'app');
   assert.equal(inj.wrapCommand, undefined, 'plain bwrap');
   const binds = pairs(inj.wrap, '--bind-try');
-  for (const d of [path.join(home, 'hive', 'agents', 'agy-1'), path.join(home, 'hive'), path.join(home, 'palace'), project, path.join(home, '.gemini', 'antigravity-cli')]) {
+  for (const d of [path.join(home, 'hive', 'agents', 'agy-1'), path.join(home, 'hive', 'research'), path.join(home, 'hive', 'lists'), path.join(home, 'palace'), project, path.join(home, '.gemini', 'antigravity-cli')]) {
     assert.ok(binds.includes(lin(d)), `${d} writable`);
   }
   assert.ok(!binds.includes(lin(home)), 'not the whole home');
+  assert.ok(!binds.includes(lin(path.join(home, 'hive'))), 'not the hive root (agent-dir-isolation.test.cjs)');
   const ro = pairs(inj.wrap, '--ro-bind-try');
   assert.equal(ro[0], lin(path.join(home, 'hive', 'agents')), 'the other agents folders are read-only');
   for (const c of [path.join(home, 'hive', 'bin'), path.join(home, '.gemini', 'antigravity-cli', 'hooks.json')]) assert.ok(ro.includes(lin(c)), `${c} read-only`);

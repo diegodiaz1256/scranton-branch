@@ -66,9 +66,10 @@ test('a pi agent is wrapped where bubblewrap runs, with Claude\'s writable set p
   const inj = await hive.ensureAgent({ id: 'pi-1', name: 'Pi', provider: 'pi', cwd: project }, { extraWritableDirs: [path.join(home, 'palace')] });
   assert.equal(inj.osSandbox, 'app');
   const binds = pairs(inj.wrap, '--bind-try');
-  for (const d of [path.join(home, 'hive', 'agents', 'pi-1'), path.join(home, 'hive'), path.join(home, 'palace'), project]) {
+  for (const d of [path.join(home, 'hive', 'agents', 'pi-1'), path.join(home, 'hive', 'research'), path.join(home, 'hive', 'lists'), path.join(home, 'palace'), project]) {
     assert.ok(binds.includes(lin(d)), `${d} writable`);
   }
+  assert.ok(!binds.includes(lin(path.join(home, 'hive'))), 'not the hive root (agent-dir-isolation.test.cjs)');
   assert.ok(pairs(inj.wrap, '--tmpfs').some((p) => p.endsWith('/.ssh')));
   const ro = pairs(inj.wrap, '--ro-bind-try');
   assert.equal(ro[0], lin(path.join(home, 'hive', 'agents')), 'the other agents folders are read-only');
