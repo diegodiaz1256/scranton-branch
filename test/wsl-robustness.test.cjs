@@ -188,3 +188,61 @@ test('the terminal view asks main for agent paths before escaping a drop', () =>
   const view = readFileSync(join(__dirname, '..', 'src/renderer/src/components/PtyTerminalView.tsx'), 'utf8');
   assert.match(view, /window\.cth\.ptyAgentPaths\(ptyId, raw\)[^]*?\.map\(escapeDroppedPath\)[^]*?window\.cth\.writePty\(/);
 });
+
+test('PtyManager.agentPaths translates for a WSL session only', () => {
+  const { PtyManager } = loadTs('src/main/pty.ts');
+  const m = new PtyManager();
+  m.sessions.set('wsl-agent', { wslDistro: 'Ubuntu' });
+  m.sessions.set('win-agent', {});
+  const dropped = ['C:\\Users\\John Doe\\Desktop\\a.png', '\\\\wsl.localhost\\Ubuntu\\home\\u\\My Office\\b.txt'];
+  assert.deepEqual(m.agentPaths('wsl-agent', dropped), ['/mnt/c/Users/John Doe/Desktop/a.png', '/home/u/My Office/b.txt']);
+  assert.deepEqual(m.agentPaths('win-agent', dropped), dropped, 'a Windows agent gets the paths unchanged');
+  assert.deepEqual(m.agentPaths('no-such-pty', dropped), dropped, 'no session: unchanged');
+});
+
+test('createWslOffice finds the home through a noisy profile and makes ~/offices/<name>', async () => {
+  const { createWslOffice } = wsl;
+  const ran = [];
+  const run = (home, mkdirError) => async (distro, cmd, args) => {
+    ran.push([distro, cmd, ...args]);
+    if (cmd === 'sh') return home;
+    if (mkdirError) throw Object.assign(new Error('Command failed'), { code: 1, stderr: Buffer.from('mkdir: permiso denegado\r\n', 'utf16le') });
+    return '';
+  };
+  assert.deepEqual(await createWslOffice('OfficeA', 'My Shop!', run('Bienvenido\n/home/u')), { ok: true, path: '\\\\wsl.localhost\\OfficeA\\home\\u\\offices\\My-Shop' });
+  assert.deepEqual(ran.at(-1), ['OfficeA', 'mkdir', '-p', '/home/u/offices/My-Shop']);
+  assert.deepEqual(await createWslOffice('OfficeRoot', 'x', run('/')), { ok: true, path: '\\\\wsl.localhost\\OfficeRoot\\offices\\x' }, 'home "/" gives /offices, not //offices');
+  assert.deepEqual(ran.at(-1), ['OfficeRoot', 'mkdir', '-p', '/offices/x']);
+  const failed = await createWslOffice('OfficeB', 'x', run('/home/u', true));
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /^OfficeB: .*permiso denegado/);
+  assert.deepEqual(await createWslOffice('OfficeC', 'x', run('Bienvenido')), { ok: false, error: 'could not find your home folder in OfficeC' });
+  assert.deepEqual(await createWslOffice('OfficeD', '...', run('/home/u')), { ok: false, error: 'give the office a name' });
+});
+
+test('probeInDistro: wsl.exe that exits cleanly with no output is an error, not "missing"', async (t) => {
+  const cp = require('node:child_process');
+  const real = cp.execFile;
+  t.after(() => { cp.execFile = real; });
+  const answers = [];
+  cp.execFile = (file, args, opts, cb) => { const a = answers.shift(); setImmediate(() => cb(a.err ?? null, Buffer.from(a.stdout ?? ''), Buffer.alloc(0))); };
+  const { probeInDistro } = wsl;
+  const errors = [];
+  const onError = (m, info) => errors.push([m, info]);
+
+  answers.push({ stdout: '' });
+  assert.deepEqual(await probeInDistro('Silent', ['claude'], onError), { claude: null });
+  assert.deepEqual(errors, [['WSL (Silent) gave no answer', { timedOut: false }]]);
+
+  errors.length = 0;
+  answers.push({ stdout: 'claude\t\n' });
+  assert.deepEqual(await probeInDistro('Silent', ['claude'], onError), { claude: null });
+  assert.deepEqual(errors, [], 'an answered "not found" is no error');
+
+  answers.push({ stdout: 'claude\t/usr/bin/claude\n' });
+  assert.deepEqual(await probeInDistro('Silent', ['claude'], onError), { claude: '/usr/bin/claude' });
+
+  answers.push({ err: Object.assign(new Error('Command failed'), { killed: true, signal: 'SIGTERM' }) });
+  await probeInDistro('Silent', ['claude'], onError);
+  assert.equal(errors.at(-1)[1].timedOut, true, 'a killed (timed-out) call says so');
+});

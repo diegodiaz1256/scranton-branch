@@ -541,16 +541,16 @@ export async function wslAgentTmpDir(distro: string): Promise<string | null> {
  * The name is reduced to a safe folder name. Async: wsl.exe may take seconds
  * (or start the distro), and a sync call froze every window meanwhile.
  */
-export async function createWslOffice(distro: string, name: string): Promise<{ ok: boolean; path?: string; error?: string }> {
+export async function createWslOffice(distro: string, name: string, run: typeof runInDistroAsync = runInDistroAsync): Promise<{ ok: boolean; path?: string; error?: string }> {
   const folder = name.trim().replace(/[^A-Za-z0-9 ._-]+/g, '').replace(/\s+/g, '-').slice(0, 60);
   if (!folder || folder.startsWith('.')) return { ok: false, error: 'give the office a name' };
   try {
     // Asked here rather than through distroHomeAsync: a failure keeps its reason.
     const home = homes.get(distro)
-      ?? rememberHome(distro, parseHomeOutput(await runInDistroAsync(distro, 'sh', ['-c', HOME_SCRIPT])), Date.now());
+      ?? rememberHome(distro, parseHomeOutput(await run(distro, 'sh', ['-c', HOME_SCRIPT])), Date.now());
     if (!home) return { ok: false, error: `could not find your home folder in ${distro}` };
     const linux = `${home === '/' ? '' : home}/offices/${folder}`;
-    await runInDistroAsync(distro, 'mkdir', ['-p', linux]);
+    await run(distro, 'mkdir', ['-p', linux]);
     return { ok: true, path: toWslUnc(distro, linux) };
   } catch (e) {
     return { ok: false, error: `${distro}: ${describeWslError(e, distro)}` };
