@@ -8,9 +8,9 @@
  * every call through unchecked: an agent's Write/Edit reached anywhere on the
  * disk while "the hive had a problem".
  *
- * Now a hive agent's hook tries again (up to 25 seconds for a tool call:
- * under the 30s hook timeout Gemini and Codex give it) and, still without an
- * answer, decides from the folders it was given at spawn (HIVE_GUARD):
+ * Now a hive agent's hook tries again (for a tool call, up to 20-25 seconds
+ * from its start, or 4 for Grok: always before the CLI's own hook timeout
+ * kills it) and, still without an answer, decides from the folders it was given at spawn (HIVE_GUARD):
  * - a file write inside its folders goes ahead; outside them, or to one of the
  *   office's control files, it is refused;
  * - a shell command goes ahead where an OS sandbox contains it (Claude Code's
@@ -21,8 +21,21 @@
  * Plain ES5 source, pasted into each shim (CommonJS and ESM alike); every
  * function takes what it needs, so it runs anywhere a hook does.
  */
+/** Largest JSON payload (bytes, newline excluded) the hook server reads in one frame. */
+export const HOOK_MAX_FRAME_BYTES = 256 * 1024;
+
 export const HOOK_OFFLINE_JS = String.raw`
 var HIVE_GUARD = (function () { try { return JSON.parse(process.env.HIVE_GUARD || 'null'); } catch (e) { return null; } })();
+var OFFICE_MAX_FRAME_BYTES = ${HOOK_MAX_FRAME_BYTES};
+// What is left of ms counted from the hook process's start (node startup and
+// reading stdin included), never under half a second. A one-shot hook whose
+// CLI kills it at a fixed timeout must decide (and refuse) before that: a
+// killed hook is read as "go ahead". Not for long-lived CLIs (pi, OpenCode).
+function officeBudget(ms) {
+  var up = 0;
+  try { up = process.uptime() * 1000; } catch (e) {}
+  return Math.max(500, ms - up);
+}
 // Ask the office: one payload, its raw answer, or null when none came. Any
 // attempt without an answer is tried again, up to tries times, with a growing
 // pause (0.5s, 1s, 2s, then 4s); the whole wait is capped at waitMs. That
@@ -32,6 +45,10 @@ var HIVE_GUARD = (function () { try { return JSON.parse(process.env.HIVE_GUARD |
 // the app (a busy Windows pipe, a bridge restarting) that gave no answer.
 function officeAsk(connect, sock, payload, waitMs, tries, cb) {
   var done = false, attempt = 0, timer = null, c = null, t0 = Date.now();
+  var line = JSON.stringify(payload) + '\n';
+  // A frame over the hook server's cap is always refused (hooks.ts): asking
+  // again would only resend it, so it gets no answer at once.
+  if ((typeof Buffer !== 'undefined' ? Buffer.byteLength(line, 'utf8') : line.length) - 1 > OFFICE_MAX_FRAME_BYTES) return cb(null);
   // Never leaves a connection open: a long-lived CLI (pi, OpenCode) asks on
   // every tool call.
   function finish(v) { if (done) return; done = true; if (timer && typeof clearTimeout === 'function') clearTimeout(timer); try { if (c) c.destroy(); } catch (e) {} cb(v); }
@@ -53,7 +70,7 @@ function officeAsk(connect, sock, payload, waitMs, tries, cb) {
     function next() { if (over || c !== me) return; over = true; retry(); }
     try {
       var s = String(sock);
-      me = c = connect(s.indexOf('tcp://') === 0 ? { host: '127.0.0.1', port: Number(s.slice(s.lastIndexOf(':') + 1)) } : s, function () { try { me.write(JSON.stringify(payload) + '\n'); } catch (e) {} });
+      me = c = connect(s.indexOf('tcp://') === 0 ? { host: '127.0.0.1', port: Number(s.slice(s.lastIndexOf(':') + 1)) } : s, function () { try { me.write(line); } catch (e) {} });
     } catch (e) { me = c = null; return retry(); }
     try { me.setEncoding('utf8'); } catch (e) {}
     me.on('data', function (d) { resp += d; });

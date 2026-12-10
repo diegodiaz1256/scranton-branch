@@ -62,6 +62,39 @@ test('waitMs caps the whole wait, retries included', async (t) => {
   assert.ok(s.seen() >= 2 && s.seen() <= 3, `asked ${s.seen()} times`);
 });
 
+test('a payload over the hook server\'s frame cap is not sent at all, so never retried', async (t) => {
+  const { HOOK_MAX_FRAME_BYTES } = loadTs('src/shared/hookOffline.ts');
+  const s = await flaky(t, 0, 'end');
+  let calls = 0;
+  const connect = (...a) => { calls++; return net.createConnection(...a); };
+  const t0 = Date.now();
+  const r = await new Promise((resolve) => officeAsk(connect, s.sock, { tool_input: { content: 'x'.repeat(HOOK_MAX_FRAME_BYTES + 1) } }, 10000, 10, resolve));
+  assert.equal(r, null);
+  assert.equal(calls, 0);
+  assert.ok(Date.now() - t0 < 200);
+  // Just under the cap still asks.
+  const ok = await new Promise((resolve) => officeAsk(connect, s.sock, { c: 'x'.repeat(HOOK_MAX_FRAME_BYTES - 20) }, 10000, 10, resolve));
+  assert.equal(ok.trim(), '{"ok":true}');
+});
+
+test('officeBudget counts from the hook process\'s start', () => {
+  const at = (uptimeS) => new Function('process', HOOK_OFFLINE_JS + '\nreturn officeBudget;')({ env: {}, uptime: () => uptimeS })(20000);
+  assert.equal(at(0), 20000);
+  assert.equal(at(3), 17000, 'node startup and stdin are part of the budget');
+  assert.equal(at(25), 500, 'never below half a second');
+});
+
+test('one-shot shims decide before their CLI kills the hook', () => {
+  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'src', 'main', 'hive.ts'), 'utf8');
+  const waitOf = (shim) => {
+    const body = src.slice(src.indexOf(`const ${shim} = \``));
+    return /officeAsk\([^,]+, \w+, payload, pre \? officeBudget\((\d+)\)/.exec(body)[1];
+  };
+  assert.equal(waitOf('HOOK_SHIM'), '20000', 'Claude and Codex (30s Codex timeout)');
+  assert.equal(waitOf('GEMINI_HOOK_SHIM'), '20000', 'Gemini (30s timeout)');
+  assert.equal(waitOf('GROK_HOOK_SHIM'), '4000', 'Grok (5s default timeout)');
+});
+
 test('a refused socket is still tried again', async () => {
   const probe = net.createServer();
   await new Promise((r) => probe.listen(0, '127.0.0.1', r));
