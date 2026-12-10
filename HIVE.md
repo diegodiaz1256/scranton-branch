@@ -56,9 +56,12 @@ stream, retrieval, reflection, and planning.
    here (they want to own the agent runtime; our runtime is the `claude` CLI).
    Optional future upgrade: **MemPalace over MCP** (validate its retrieval first —
    its public benchmarks are overstated per independent audit).
-5. **Autonomous loop = `Stop` hook.** An agent that finishes drains its inbox via
-   a `Stop` hook that returns `{"decision":"block","reason":…}` to keep it
-   working, guarded by `stop_hook_active` to prevent infinite loops.
+5. **Autonomous loop = idle nudge + mid-turn steer.** The `Stop` hook never
+   blocks to drain mail (a forced continuation bypassed the user's draft and the
+   HITL gates, and spent credits while a person was answering). An idle agent with
+   unread mail gets an inbox nudge through the message queue
+   (`docs/message-queue.md`), listing the mail oldest first; an agent mid-turn gets
+   one coalesced steer note (hook `additionalContext`) at its next tool call.
 
 ---
 
@@ -76,16 +79,15 @@ hive/
   agents/<agentId>/
     identity.md          # who am I, my role, my capabilities  (read at start)
     memory.md            # my long-term memory  (I read at start, append as I learn)
-    inbox/               # messages delivered TO me — <ts>-<msgid>.json
+    inbox/               # messages delivered TO me — <msgid>.json, names sort in send order
     inbox/.done/         # processed messages (kept for audit, not deleted)
     outbox/              # messages I want to SEND — router drains these
-    cursor.json          # { lastProcessed: <msgid> }  — avoids reprocessing
 ```
 
 Design rules that make this robust:
 - **One JSON file per message**, written via temp-file + atomic `rename` — never
   a co-edited shared mailbox file (those conflict under git).
-- **Append-only** `log.jsonl`; consumers track their own cursor.
+- **Append-only** `log.jsonl`; consumers track their own read position.
 - `board.md` is the one genuinely co-edited file — it goes through the god agent
   (single scribe) to avoid conflicts.
 
@@ -98,7 +100,7 @@ LISP syntax. Seven semantic fields:
 
 ```jsonc
 {
-  "id":            "2026-05-30T14-03-11-123Z-a1b2",  // unique, time-sortable
+  "id":            "2026-05-30T14-03-11-123Z-0000-a1b2c3",  // minted by the router; sorts in send order
   "conversation":  "conv-7f3",                        // groups a thread
   "in_reply_to":   "<prev msgid> | null",
   "from":          "agent.researcher",
@@ -109,14 +111,22 @@ LISP syntax. Seven semantic fields:
   "hops":          3,            // ++ per reply; capped to kill ping-pong loops
   "requires_reply": true,        // only request/query/propose obligate a reply
   "needs_human":   false,        // router/god may flip this to escalate
-  "created_at":    "ISO-8601"
+  "created_at":    "ISO-8601",
+  "supersedes":    "<earlier msgid from the same sender> (optional)"
 }
 ```
 
 Anti-livelock rules: only `request`/`query`/`propose` obligate a reply (pure
 `inform`/`done` are terminal); every reply increments `hops`; past a hop cap the
-god agent escalates instead of letting two agents loop forever; re-seeing a
-processed `id` is a no-op (idempotent via cursor).
+god agent escalates instead of letting two agents loop forever. A handled message
+moves to `inbox/.done/`, so it is not seen again; a reply whose `in_reply_to`
+names a message in the replier's inbox moves it there, and `supersedes` files the
+sender's earlier message if it is still unread.
+
+Order: the router routes outbox files oldest first and mints ids that sort in send
+order, so an inbox listed by name is in send order. Agents work it oldest first; a
+later contradicting message wins, and a cancel never undoes finished or approved
+work without asking the sender.
 
 ---
 
@@ -134,12 +144,17 @@ agent B mid-task needs something from agent C
 └──────────────────────────────────────────────────────────────────────────┘
         │ delivered to C's inbox
         ▼
-agent C finishes its current turn → Stop hook fires
-        │ hook POSTs to the hive socket; main process checks C's inbox
-        │ unread messages?  → reply {"decision":"block","reason": <messages>}
+agent C mid-turn?  → one steer note (hook additionalContext) at its next tool
+        │            call lists the new mail; C decides whether it changes its work
+agent C idle?      → the renderer queues an inbox nudge (oldest first, with the
+        │            precedence rules); the message queue types it once the
+        │            prompt is free (docs/message-queue.md)
         ▼
-agent C keeps working: reads the messages, acts, replies via its own outbox
+agent C reads the messages oldest first, acts, replies via its own outbox
 ```
+
+The `Stop` hook does not block to drain mail: that forced continuation bypassed
+the user's draft and the HITL gates.
 
 The same hook socket drives the avatars: `PreToolUse`/`PostToolUse` payloads move
 an agent to the right station (replacing today's `mockEvents.ts` / PTY-scraping).
@@ -172,9 +187,9 @@ is the primary control surface — tune the prompt, not the code.
   read their memory/inbox at task start and send via outbox; the router delivers;
   everything is committed and visible.
 - **Phase 1 — Autonomy** ✅: `hooks.ts` UDS server + `cth-hook` shim (attached per
-  agent via `--settings`) + `Stop`-loop so agents drain their inbox automatically
-  and keep running (guarded by `stop_hook_active` + cursor); hook events stream to
-  the renderer to drive avatars.
+  agent via `--settings`); hook events stream to the renderer to drive avatars.
+  (The original `Stop`-loop that blocked to drain the inbox was removed: mail now
+  arrives by idle nudge or mid-turn steer, see §5.)
 - **Phase 2 — God mode** ✅: the god agent auto-spawns into Michael's room
   (`desk-ceo` reserved) and, on a fresh spawn, is started with `/remote-control`
   (best-effort) plus an orientation prompt so it begins running the floor on its
@@ -200,9 +215,9 @@ is the primary control surface — tune the prompt, not the code.
 | Risk | Mitigation |
 | --- | --- |
 | `index.lock` corruption | Single committer (main process), retry+backoff, stale-lock cleanup |
-| Infinite Stop-hook loop | Guard on `stop_hook_active`; `hops` cap; `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` |
+| Infinite Stop-hook loop | `Stop` never blocks for mail; `hops` cap |
 | Two agents ping-ponging | Only request/query/propose obligate replies; hop cap → god escalates |
-| Reprocessing messages | Per-agent `cursor.json`; processed messages move to `inbox/.done/` |
+| Reprocessing messages | Processed messages move to `inbox/.done/` (a reply or a `supersedes` files them too) |
 | `memory.md` unbounded growth | Phase 3 reflection/summarization |
 | Modifying the user's repo with hooks | Write hooks to `<cwd>/.claude/settings.local.json` (gitignored convention) |
 

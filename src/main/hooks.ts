@@ -486,8 +486,8 @@ export class HookServer {
       return {};
     }
 
-    // 7C.3 — a graceful operator HALT overrides everything (incl. the inbox
-    // drain below): stop the agent CLEANLY at this hook boundary rather than
+    // 7C.3 — a graceful operator HALT overrides everything (incl. the steer
+    // notes below): stop the agent CLEANLY at this hook boundary rather than
     // killing the PTY. session_id is in the payload for a later --resume.
     if (agentId && this.control?.shouldHalt(agentId)) {
       this.emit(agentId, event, p);

@@ -12,7 +12,7 @@
  *   - steer (#7C.2) → the next UserPromptSubmit/PostToolUse returns
  *     additionalContext, injecting guidance into the agent's context once.
  *   - halt (#7C.3) → the next hook boundary returns { continue:false } so the
- *     agent stops CLEANLY (vs killing the PTY). Overrides the inbox-drain.
+ *     agent stops CLEANLY (vs killing the PTY).
  *
  * Runs in the Electron main process; no electron import (unit-testable).
  */
