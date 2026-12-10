@@ -260,19 +260,28 @@ export function wslSecretRun(distro: string, cwd: string, command: string): { fi
  *  the same login shell + version managers agents get. One wsl.exe call.
  *  When wsl.exe failed, timed out or answered nothing, every bin is null AND
  *  `onError` is called: a caller must not read that as "not installed". */
-export function probeInDistro(distro: string, bins: string[], onError?: (message: string) => void): Promise<Record<string, string | null>> {
+export function probeInDistro(
+  distro: string,
+  bins: string[],
+  onError?: (message: string, info: { timedOut: boolean }) => void
+): Promise<Record<string, string | null>> {
   const safe = bins.filter((b) => /^[A-Za-z0-9._-]+$/.test(b));
   const script = [...WSL_SETUP, 'for b in "$@"; do printf "%s\\t%s\\n" "$b" "$(command -v "$b" 2>/dev/null)"; done'].join('; ');
   return new Promise((resolve) => {
     execFile('wsl.exe', ['-d', distro, '--exec', 'bash', '-lc', script, 'bash', ...safe], { encoding: 'buffer', timeout: 45000, windowsHide: true }, (err, stdout) => {
       const out: Record<string, string | null> = Object.fromEntries(safe.map((b) => [b, null]));
-      if (err) { onError?.(describeWslError(wslFailure(err), distro)); resolve(out); return; }
+      if (err) {
+        const e = err as Error & { killed?: boolean; code?: unknown };
+        onError?.(describeWslError(wslFailure(err), distro), { timedOut: !!e.killed || e.code === 'ETIMEDOUT' });
+        resolve(out);
+        return;
+      }
       let answered = 0;
       for (const line of stdout.toString('utf8').split(/\r?\n/)) {
         const [b, p] = line.split('\t');
         if (b && b in out) { out[b] = p?.trim() || null; answered++; }
       }
-      if (safe.length && !answered) onError?.(`WSL (${distro}) gave no answer`);
+      if (safe.length && !answered) onError?.(`WSL (${distro}) gave no answer`, { timedOut: false });
       resolve(out);
     });
   });
@@ -285,13 +294,19 @@ export type BinCheck = { found: true } | { found: false; error?: string };
 /** How long a bin found in a distro is trusted without asking again. */
 export const BIN_FOUND_TTL_MS = 10 * 60_000;
 const binsFound = new Map<string, number>();
+/** How long a distro whose probe timed out is taken as "not answering". */
+export const WSL_SILENT_MS = 45_000;
+const silentDistros = new Map<string, { until: number; error: string }>();
 
 /**
  * Is `bin` installed inside `distro`? For a spawn's fail-fast check. A probe
- * that fails (wsl.exe busy or slow under load, a timeout) is retried once,
- * and if it fails again the error is returned instead of "not installed",
- * which sent the user to install a CLI they already had. A bin found is
- * remembered for BIN_FOUND_TTL_MS: spawning many agents asks WSL once.
+ * that fails fast (wsl.exe busy under load) is retried once, and if it fails
+ * again the error is returned instead of "not installed", which sent the user
+ * to install a CLI they already had. A probe that timed out is not retried
+ * (spawn requests are handled one after another: two 45 s waits per request
+ * blocked the whole queue), and the distro is taken as not answering for
+ * WSL_SILENT_MS, so the rest of the queue fails fast with the same error.
+ * A bin found is remembered for BIN_FOUND_TTL_MS: many spawns ask WSL once.
  */
 export async function checkBinInDistro(
   distro: string,
@@ -299,19 +314,27 @@ export async function checkBinInDistro(
   probe: typeof probeInDistro = probeInDistro,
   now: () => number = Date.now
 ): Promise<BinCheck> {
-  const key = `${distro.toLowerCase()}\n${bin}`;
+  const dkey = distro.toLowerCase();
+  const key = `${dkey}\n${bin}`;
   const at = binsFound.get(key);
   if (at !== undefined && now() - at < BIN_FOUND_TTL_MS) return { found: true };
+  const silent = silentDistros.get(dkey);
+  if (silent && now() < silent.until) return { found: false, error: silent.error };
   let error = '';
   for (let attempt = 0; attempt < 2; attempt++) {
-    const failure: { message?: string } = {};
-    const r = await probe(distro, [bin], (m) => { failure.message = m; });
+    const failure: { message?: string; timedOut?: boolean } = {};
+    const r = await probe(distro, [bin], (m, info) => { failure.message = m; failure.timedOut = !!info?.timedOut; });
     if (failure.message === undefined) {
+      silentDistros.delete(dkey);
       if (!r[bin]) return { found: false };
       binsFound.set(key, now());
       return { found: true };
     }
     error = failure.message;
+    if (failure.timedOut) {
+      silentDistros.set(dkey, { until: now() + WSL_SILENT_MS, error });
+      break;
+    }
   }
   return { found: false, error };
 }

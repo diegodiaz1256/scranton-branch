@@ -98,13 +98,13 @@ test('a failed home lookup is retried later, a found one is cached', () => {
 });
 
 /** A fake probeInDistro answering from a list, one entry per call:
- *  { error } fails the call, { path } is where the bin resolves (null: missing). */
+ *  { error, timedOut? } fails the call, { path } is where the bin resolves (null: missing). */
 function fakeProbe(answers) {
   const calls = [];
   const probe = async (distro, bins, onError) => {
     calls.push({ distro, bins });
     const a = answers[Math.min(calls.length - 1, answers.length - 1)];
-    if (a.error) { onError?.(a.error); return { [bins[0]]: null }; }
+    if (a.error) { onError?.(a.error, { timedOut: !!a.timedOut }); return { [bins[0]]: null }; }
     return { [bins[0]]: a.path };
   };
   return { probe, calls };
@@ -112,17 +112,35 @@ function fakeProbe(answers) {
 
 test('a WSL probe that fails is retried, then reported as an error, never as "not installed"', async () => {
   const { checkBinInDistro } = wsl;
-  const failing = fakeProbe([{ error: 'WSL (Ubuntu) took too long to answer.' }]);
-  assert.deepEqual(await checkBinInDistro('ProbeA', 'claude', failing.probe), { found: false, error: 'WSL (Ubuntu) took too long to answer.' });
+  const failing = fakeProbe([{ error: 'Catastrophic failure' }]);
+  assert.deepEqual(await checkBinInDistro('ProbeA', 'claude', failing.probe), { found: false, error: 'Catastrophic failure' });
   assert.equal(failing.calls.length, 2, 'one retry');
 
-  const flaky = fakeProbe([{ error: 'timed out' }, { path: '/home/u/.local/bin/claude' }]);
+  const flaky = fakeProbe([{ error: 'busy' }, { path: '/home/u/.local/bin/claude' }]);
   assert.deepEqual(await checkBinInDistro('ProbeB', 'claude', flaky.probe), { found: true });
   assert.equal(flaky.calls.length, 2);
 
   const missing = fakeProbe([{ path: null }]);
   assert.deepEqual(await checkBinInDistro('ProbeC', 'claude', missing.probe), { found: false });
   assert.equal(missing.calls.length, 1, 'a clean "not found" is not retried');
+});
+
+test('a timed-out probe is not retried, and the queue behind it fails fast', async () => {
+  const { checkBinInDistro, WSL_SILENT_MS } = wsl;
+  let t = 1000;
+  const now = () => t;
+  const hung = fakeProbe([{ error: 'WSL (Hung) took too long to answer.', timedOut: true }]);
+  const first = await checkBinInDistro('Hung', 'claude', hung.probe, now);
+  assert.deepEqual(first, { found: false, error: 'WSL (Hung) took too long to answer.' });
+  assert.equal(hung.calls.length, 1, 'no second 45 s wait');
+  // the next requests for that distro (any bin) are answered without asking WSL
+  assert.deepEqual(await checkBinInDistro('hung', 'codex', hung.probe, now), first);
+  assert.equal(hung.calls.length, 1);
+  // after the window WSL is asked again, and an answer clears the mark
+  t += WSL_SILENT_MS;
+  const back = fakeProbe([{ path: '/usr/bin/codex' }]);
+  assert.deepEqual(await checkBinInDistro('Hung', 'codex', back.probe, now), { found: true });
+  assert.deepEqual(await checkBinInDistro('Hung', 'qwen', fakeProbe([{ path: null }]).probe, now), { found: false });
 });
 
 test('a bin found in a distro is trusted for a while, then asked again', async () => {
