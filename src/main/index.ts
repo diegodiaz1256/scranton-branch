@@ -1093,7 +1093,13 @@ const preservedWorktrees = new Map<string, PreservedWorktree>();
  * step is wrapped so a teardown error can never crash the caller (an IPC
  * handler or node-pty's onExit).
  */
-function teardownPty(id: string): void {
+function teardownPty(id: string, opts: { restart?: boolean } = {}): void {
+  // An in-place restart (kill, then spawn again under the same pty id): the
+  // agent is coming straight back in the same folder. So a worker stays
+  // tracked, its worktree is neither finalized nor reported as "preserved"
+  // (that told the orchestrator a live worker had ended), and its card stays on
+  // the floor. The respawn's pty:spawn settles it (see settleRestart).
+  const restart = opts.restart === true;
   // Ephemeral-worker flag, read BEFORE the cleanup below deletes the entry. All
   // worker deaths (done-release, idle/token reap, manual stop, crash) funnel
   // through here, so this is the one place their floor card gets archived
@@ -1128,7 +1134,9 @@ function teardownPty(id: string): void {
     }
   }
   // 2) Remove the isolated worktree, if any. Non-blocking; errors are logged.
-  const wtPath = worktreePaths.get(id);
+  //    Kept as is through a restart: the map entries stay so the agent's real
+  //    end later finalizes it.
+  const wtPath = restart ? undefined : worktreePaths.get(id);
   if (wtPath) {
     const origCwd = worktreeOrigins.get(id) ?? wtPath;
     worktreePaths.delete(id);
@@ -1145,6 +1153,19 @@ function teardownPty(id: string): void {
       void finalizeAgentWorktree(wtPath, origCwd, agentId ?? id);
     }
   }
+  if (restart) {
+    restartingPtys.add(id);
+    // A restart whose respawn never comes (the renderer went away) is an end.
+    setTimeout(() => {
+      if (restartingPtys.has(id) && !spawnsInFlight.has(id) && !ptyManager.list().some((p) => p.id === id)) {
+        restartingPtys.delete(id);
+        teardownPty(id);
+      }
+    }, 120_000).unref?.();
+    syncKeepAwake();
+    return;
+  }
+  restartingPtys.delete(id);
   // A worker whose isolation failed (non-repo cwd) has no worktree to gate above —
   // still clear its tracking entry so the controller stops watching a dead PTY.
   if (workerRec && liveWorkers.get(workerRec.workerId) === workerRec) liveWorkers.delete(workerRec.workerId);
@@ -4332,6 +4353,7 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
   try { temp = tempId && hive.enabled() ? hive.registry().agents[tempId]?.temp : undefined; } catch { temp = undefined; }
   if (tempId && temp && workerDoneAt(tempId, temp.spawnedAt) !== null) {
     if (!opts.reopen) {
+      settleRestart(opts.id, false);
       hive.setArchived(tempId, true);
       console.log(`[worker] not restoring ${tempId}: it already signaled done`);
       return { ok: false, error: 'its job is done (a finished temp is archived, not restored)', finishedTemp: true };
@@ -4385,6 +4407,10 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
       }
       return res;
     })
+    .then((res) => {
+      settleRestart(opts.id, res.ok);
+      return res;
+    })
     .finally(() => {
       spawnsInFlight.delete(opts.id);
       spawnStepsDone(opts.id);
@@ -4425,6 +4451,16 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
 
 /** pty ids whose start is still running (see the pty:spawn watchdog). */
 const spawnsInFlight = new Set<string>();
+/** pty ids killed for an in-place restart (pty:kill `restart`) whose respawn
+ *  has not settled yet. Their teardown was deferred (teardownPty). */
+const restartingPtys = new Set<string>();
+/** The respawn after a restart settled: on success the agent simply goes on;
+ *  on failure it has ended after all, so finish the teardown deferred at the
+ *  kill (worktree gate, worker tracking, card). */
+function settleRestart(ptyId: string, ok: boolean): void {
+  if (!restartingPtys.delete(ptyId)) return;
+  if (!ok && !ptyManager.list().some((p) => p.id === ptyId)) teardownPty(ptyId);
+}
 /** The floor card main sends for an agent the renderer did not card itself
  *  (mirrors AgentSpawnCard in the preload). `ptyId` defaults to `id`. */
 interface AgentSpawnCard {
@@ -5190,13 +5226,14 @@ ipcMain.handle('pty:redraw', (_evt, id: string) => {
   if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
   return ptyManager.redraw(id);
 });
-ipcMain.handle('pty:kill', (_evt, id: string) => {
+ipcMain.handle('pty:kill', (_evt, id: string, opts?: { restart?: boolean }) => {
   if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
   // Kill the process, then run the shared lifecycle teardown (archive the agent,
   // remove its isolated worktree, drop the maps). teardownPty is idempotent, so
   // node-pty firing onExit once the child actually dies is a harmless no-op.
+  // `restart`: the caller spawns it again under this id right away.
   const res = ptyManager.kill(id);
-  teardownPty(id);
+  teardownPty(id, { restart: opts?.restart === true });
   return res;
 });
 ipcMain.handle('pty:list', () => ptyManager.list());

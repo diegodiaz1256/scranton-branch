@@ -766,8 +766,10 @@ const api = {
     ipcRenderer.invoke('pty:resize', id, cols, rows),
   redrawPty: (id: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('pty:redraw', id),
-  killPty: (id: string): Promise<{ ok: boolean; error?: string }> =>
-    ipcRenderer.invoke('pty:kill', id),
+  /** `restart`: the caller spawns this pty id again right away (an in-place
+   *  restart), so main keeps the agent's worktree, worker tracking and card. */
+  killPty: (id: string, opts?: { restart?: boolean }): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('pty:kill', id, opts),
   listPtys: (): Promise<Array<{
     id: string;
     cwd: string;
