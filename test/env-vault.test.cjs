@@ -130,6 +130,24 @@ test('on a WSL floor a runner runs inside the distro, secrets over stdin, output
   assert.ok(!out.output.includes('wsl_secret_value'), out.output);
 });
 
+test('on a WSL floor a runner for a Windows folder runs in the distro too (at /mnt/<drive>)', { skip: process.platform !== 'win32' }, async (t) => {
+  const { execFileSync } = require('node:child_process');
+  let distro = null;
+  try {
+    const raw = execFileSync('wsl.exe', ['-l', '-q'], { timeout: 15000 });
+    distro = raw.toString('utf16le').replace(/\0/g, '').split(/\r?\n/).map((s) => s.trim()).filter((s) => s && !/^docker-desktop/i.test(s))[0] ?? null;
+  } catch { /* no WSL */ }
+  if (!distro) { t.skip('no WSL distribution'); return; }
+  const { setWslFloorSource } = loadTs('src/main/wsl.ts');
+  setWslFloorSource(() => distro);
+  t.after(() => setWslFloorSource(() => null));
+  const { v } = vault();
+  const { id } = v.setRunner({ name: 'where', command: 'echo "kernel=$(uname -s) pwd=$PWD"', secrets: [], approval: 'never' });
+  const out = await v.run(id, { agentName: 'Pam', cwd: require('node:os').tmpdir(), fingerprint: 'x' });
+  assert.equal(out.ok, true, out.error);
+  assert.match(out.output, /kernel=Linux pwd=\/mnt\/[a-z]\//);
+});
+
 test('an agent can propose a runner; it exists only once the human approves it', async () => {
   const yes = vault();
   yes.v.setVar({ name: 'DATABASE_URL', kind: 'secret' }, 'postgres://u:hunter2@db/x');
