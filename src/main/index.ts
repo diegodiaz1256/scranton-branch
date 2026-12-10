@@ -93,6 +93,7 @@ import * as integrations from './integrations';
 import { applyMissionRequest, type MissionLike } from '../shared/missionRequests';
 import { cleanCustomBundles } from '../shared/roleBundles';
 import { Factories } from './factories';
+import { WslReviveWatcher, wslBringUp, wslIsRunning } from './wslRevive';
 import { createWslOffice, describeWslError, distroHomeUnc, fromLinuxPath, runInDistroAsync, listDistros, toLinuxPath, toWslUnc, mirroredNetworking, distroMirrored, parseWslPath, agentWslPlace, setWslFloorSource, probeInDistro, WSL_INSTALL, wslAgentTmpDir } from './wsl';
 import { WslBridge } from './wslBridge';
 import { appImageRelaunch } from './appImageLauncher';
@@ -1629,7 +1630,27 @@ function removeWorkerScratch(workerId: string): void {
 // SAME pty/window (no user click). Provider-agnostic. Idempotent by construction: the
 // relaunch carries `noAutoInstall`, so the installer can never fire (let alone loop) a
 // second time — a binary that's somehow still missing just spawns and exits normally.
+/** Agents whose WSL distro went away (VM restart, wsl --shutdown, crash) are
+ *  resumed once it is back, through the renderer's auto-revive (power:resume),
+ *  the same resume-spawn as "Restart & Continue" (wslRevive.ts). */
+const wslRevive = new WslReviveWatcher({
+  isRunning: wslIsRunning,
+  bringUp: wslBringUp,
+  revive: (distro, ids) => {
+    if (quitting) return;
+    try { liveWebContents()?.send('power:resume', { reason: `wsl-restart:${distro}`, awayMs: null, dead: ids, total: ptyManager.list().length + ids.length }); } catch { /* window gone */ }
+  },
+  notify: (title, body) => breakerToast(title, body),
+  log: (m) => console.log(m)
+});
+
 ptyManager.setExitHandler((id, exitCode, info) => {
+  // An agent inside WSL whose process ended on its own: maybe its distro went
+  // away (wslRevive judges). Temps are not revived: their job is reported.
+  if (process.platform === 'win32' && !quitting && ptyToAgent.has(id) && !workerByPty(id)) {
+    const place = agentWslPlace(info?.cwd, hive.wslRoot()?.distro);
+    if (place) wslRevive.exited(id, place.distro);
+  }
   // Record an ABNORMAL death before teardown — teardownPty drops the
   // pty->agent mapping, so after it runs we can no longer say WHOSE process
   // died. Only abnormal exits are recorded (recordAgentExit returns early on a
