@@ -56,6 +56,9 @@ test('an agy agent is wrapped where bubblewrap runs, with Claude\'s writable set
   const project = path.join(home, 'project');
   fs.mkdirSync(project);
   const hive = agyHive(home, true);
+  // Native Linux puts the hook socket in the hive root (Windows: a named
+  // pipe): the same here on every platform.
+  hive.sockPath = () => path.join(home, 'hive', 'hooks.sock');
   const inj = await hive.ensureAgent({ id: 'agy-1', name: 'Angela', provider: 'antigravity', cwd: project }, { extraWritableDirs: [path.join(home, 'palace')] });
   assert.equal(inj.osSandbox, 'app');
   assert.equal(inj.wrapCommand, undefined, 'plain bwrap');

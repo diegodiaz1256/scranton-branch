@@ -4022,7 +4022,13 @@ export class HiveManager {
     // (and --unshare-net does not stop a socket on disk), so it is covered
     // unless the human allowed Docker; always for a custodian.
     const dockerHide = opts.docker && !opts.lockdown ? [] : await this.dockerSockets();
-    const sockDir = sock && !/^tcp:/.test(sock) && !/^\\\\/.test(sock) ? [dirname(sock)] : [];
+    // Its folder writable, so the app can make the socket again after a
+    // restart and a running agent still finds it. Not when that folder is the
+    // hive root (native Linux's usual <hive>/hooks.sock): that would open every
+    // other agent's folder (sandboxWritableDirs). There, the read-only view of
+    // the root is enough: connect() on a socket needs no writable mount (as
+    // with the Docker socket below), and a new socket shows through it.
+    const sockDir = sock && !/^tcp:/.test(sock) && !/^\\\\/.test(sock) && resolve(dirname(sock)) !== resolve(root) ? [dirname(sock)] : [];
     const lin = (p: string): string => this.forAgent(p).replace(/\\/g, '/');
     const userHome = lin(this.userHome());
     const state = cliStateMounts(cli, userHome);

@@ -63,6 +63,9 @@ test('a pi agent is wrapped where bubblewrap runs, with Claude\'s writable set p
   // As the agent sees paths (a WSL floor's distro, or Linux itself).
   const lin = (p) => p.replace(/^([A-Za-z]):/, (_m, d) => `/mnt/${d.toLowerCase()}`).split(path.sep).join('/');
   hive.forAgent = lin;
+  // Native Linux puts the hook socket in the hive root (Windows: a named
+  // pipe): the same here on every platform. Its folder is not opened for it.
+  hive.sockPath = () => path.join(home, 'hive', 'hooks.sock');
   const inj = await hive.ensureAgent({ id: 'pi-1', name: 'Pi', provider: 'pi', cwd: project }, { extraWritableDirs: [path.join(home, 'palace')] });
   assert.equal(inj.osSandbox, 'app');
   const binds = pairs(inj.wrap, '--bind-try');
