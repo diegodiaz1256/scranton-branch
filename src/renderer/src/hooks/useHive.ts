@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { useStore, type Agent, type QueuedMessage, type StationKind, type ToolKind } from '@/store/store';
 import { takePendingSpawn } from '@/store/pendingSpawns';
+import { orphanedAgentCards } from '../../../shared/orphanedAgents';
 import {
   buildSpawnCommand,
   ASSISTANT_MODEL,
@@ -1173,6 +1174,44 @@ export function useHive(config: HarnessConfig | null): void {
       if (e?.id) useStore.getState().archiveAgent(e.id);
     });
     return () => { offSpawn?.(); offArchive?.(); };
+  }, [config?.onboardingComplete]);
+
+  // 5b') Agents main archived at boot because no terminal owned them, that this
+  //      roster never carded (one whose start outlived the spawn watchdog ran
+  //      unseen). Put them in the archived list so Manager shows them and
+  //      Reopen can bring them back; otherwise they were archived invisibly.
+  useEffect(() => {
+    if (!config?.onboardingComplete) return;
+    void Promise.all([window.cth.hiveOrphanedAtBoot?.() ?? Promise.resolve([]), window.cth.hiveRegistry()])
+      .then(([ids, reg]) => {
+        if (!ids.length) return;
+        const { agents, archivedAgents, restorableAgents } = useStore.getState();
+        const known = new Set([...agents, ...archivedAgents, ...restorableAgents].map((a) => a.id));
+        const cards = orphanedAgentCards(reg.agents ?? {}, ids, known);
+        useStore.getState().addArchivedAgents(cards.map((c) => {
+          const character = OFFICE_CAST.find((m) => m.displayName.toLowerCase() === c.name.trim().toLowerCase())?.name ?? DEFAULT_CHARACTER;
+          let h = 0;
+          for (const ch of c.id) h = (h + ch.charCodeAt(0)) % SPAWN_ACCENTS.length;
+          const agent: Agent = {
+            id: c.id,
+            name: c.name,
+            character,
+            accent: SPAWN_ACCENTS[h],
+            description: c.role || 'a fresh harness',
+            project: c.cwd.split(/[\\/]/).filter(Boolean).pop() || 'hive',
+            tmuxTarget: '',
+            cwd: c.cwd,
+            status: 'idle',
+            action: 'archived',
+            progress: 0,
+            provider: c.provider as Agent['provider'],
+            isGod: false,
+            archived: true
+          };
+          return agent;
+        }));
+      })
+      .catch(() => { /* hive not ready, or an older main */ });
   }, [config?.onboardingComplete]);
 
   // 5c) v0.3.4 voice bridge: main stages queue insertions (clear_context) and

@@ -1987,12 +1987,18 @@ function archiveOrphanedAgents(): void {
       if (id === reg.godId) continue;        // god is never archived
       if (ptyForAgent(id)) continue;         // has a live PTY → genuinely active
       hive.setArchived(id, true);            // stale archived:false orphan → archive
+      orphanedAtBoot.add(id);
       console.log('[migration] archived orphaned agent (no live PTY):', id);
     }
   } catch (e) {
     console.error('[migration] archiveOrphanedAgents failed:', e);
   }
 }
+/** Ids archiveOrphanedAgents archived at this boot. The renderer adds the ones
+ *  its roster never knew (an agent that ran without a card) to its archived
+ *  list, so they show in Manager and can be reopened (shared/orphanedAgents.ts). */
+const orphanedAtBoot = new Set<string>();
+ipcMain.handle('hive:orphanedAtBoot', (): string[] => [...orphanedAtBoot]);
 
 /** One-time migration: ensure the built-in hourly ops standup exists for installs
  *  that predate it. Guarded by `opsStandupSeeded` so a user who later deletes the

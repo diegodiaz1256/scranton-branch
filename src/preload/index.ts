@@ -942,6 +942,8 @@ const api = {
 
   // ─── Hive (multi-agent coordination) ─────────────────────────────────────
   hiveRegistry: (): Promise<HiveRegistry> => ipcRenderer.invoke('hive:registry'),
+  /** Agent ids the startup migration archived because no terminal owned them. */
+  hiveOrphanedAtBoot: (): Promise<string[]> => ipcRenderer.invoke('hive:orphanedAtBoot'),
   /** Persist a hire/job role to hive registry.json + identity.md (no respawn). */
   hivePatchAgentRole: (id: string, role: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('hive:patchAgentRole', id, role),
