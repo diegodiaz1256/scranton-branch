@@ -138,6 +138,18 @@ test('new submit: an Enter that was eaten is pressed once more, and the text is 
   assert.match(tui.input, /hive inbox/);
 });
 
+test('a full nudge (12 messages) that wraps past 20 rows is still seen stuck', async () => {
+  const tui = new FakeClaude();
+  const io = harness(tui, { stalled: true });
+  const mail = Array.from({ length: 12 }, (_, i) => ({
+    id: `2026-12-10T10-00-${String(i).padStart(2, '0')}-000Z-0000-aaaaaa`, from: 'god-1', act: 'request',
+    subject: `a fairly long subject line number ${i} for the inbox`, created_at: '2026-12-10T10:00:00.000Z'
+  }));
+  const text = inboxNudgeText(mail);
+  assert.ok(text.length / 56 > 20, 'wraps to more than 20 rows at 56 columns');
+  assert.equal(await submitAndVerify(io, text, 'custom'), 'stuck');
+});
+
 test('new submit: a lost Enter is retried and the message goes through', async () => {
   const tui = new FakeClaude();
   let dropped = false;

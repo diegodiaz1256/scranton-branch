@@ -39,7 +39,7 @@ import { sanitizeTerminalSelection } from './terminalSelection';
 import { detectRemoteControl, isRemoteControlConfirm, isRemoteControlMenu } from '@shared/remoteControl';
 import { isChromeLine, usageNotice } from '@shared/terminalChrome';
 import { detectMenu } from '@shared/terminalMenu';
-import { inputAreaHas, inputAreaText, showsUsageLimit } from '@shared/ptySubmit';
+import { INPUT_AREA_MAX_ROWS, inputAreaHas, inputAreaText, showsUsageLimit } from '@shared/ptySubmit';
 import { isRepaintEcho, repaintEchoUntil } from '@shared/ptyRepaint';
 import { useStore } from '@/store/store';
 import { terminalKeySequence } from './terminalKeys';
@@ -572,7 +572,7 @@ export function terminalInputHas(ptyId: string, probe: string): boolean | null {
   try {
     const buf = entry.term.buffer.active;
     const cursor = buf.baseY + buf.cursorY;
-    const from = Math.max(0, cursor - 20);
+    const from = Math.max(0, cursor - INPUT_AREA_MAX_ROWS);
     const rows: string[] = [];
     for (let y = from; y <= cursor; y++) rows.push(buf.getLine(y)?.translateToString(true) ?? '');
     return inputAreaHas(inputAreaText(rows, cursor - from), probe);

@@ -99,6 +99,13 @@ export function submitProbe(text: string, max = 24): string {
   return first.replace(/\s+/g, ' ').trim().slice(0, max).trim();
 }
 
+/** How many rows above the cursor the input area may span. The inbox nudge
+ *  lists up to 12 messages and the precedence rules, so on a narrow terminal it
+ *  wraps to 20-40 rows; read fewer and its first line (the probe) is above the
+ *  window, so a stuck nudge reads as sent. The box's frame row still ends the
+ *  read early. */
+export const INPUT_AREA_MAX_ROWS = 64;
+
 /** A row that is only a TUI's box drawing (or blank): the edge of its input box. */
 function isFrameRow(row: string): boolean {
   return /^[\s─-╿▀-▟]*$/.test(row);
@@ -111,7 +118,7 @@ function isFrameRow(row: string): boolean {
  * box, and draw the box with a frame row above it, so this stops before the
  * transcript — where a message that WAS submitted is echoed back.
  */
-export function inputAreaText(rows: readonly string[], cursorRow: number, maxRows = 16): string {
+export function inputAreaText(rows: readonly string[], cursorRow: number, maxRows = INPUT_AREA_MAX_ROWS): string {
   const out: string[] = [];
   for (let y = cursorRow; y >= 0 && y > cursorRow - maxRows; y--) {
     const row = rows[y] ?? '';
