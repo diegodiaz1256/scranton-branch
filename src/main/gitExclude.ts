@@ -50,16 +50,35 @@ const defaultRunGit: RunGit = (cwd, args) => new Promise((resolve, reject) => {
  * Returns the exclude file it wrote to, or null.
  */
 export async function excludeOfficeFromRepo(officeDir: string, runGit: RunGit = defaultRunGit): Promise<string | null> {
+  return excludeFromRepo(officeDir, excludeLines, runGit);
+}
+
+/**
+ * Make sure the repo holding `worktree` ignores the files the office put at
+ * its top (sandboxGuardedFiles.ts: an .mcp.json that declares nothing).
+ * `paths` are relative and `/`-separated. In a linked worktree git keeps
+ * info/exclude in the shared .git, so the line covers the project's other
+ * checkouts too; it names the top folder's file only.
+ */
+export async function excludeWorktreeFiles(worktree: string, paths: string[], runGit: RunGit = defaultRunGit): Promise<string | null> {
+  if (!paths.length) return null;
+  return excludeFromRepo(worktree, (prefix) => {
+    const p = prefix.replace(/\\/g, '/').replace(/^\/+/, '');
+    return paths.map((f) => `/${p}${f.replace(/^\/+/, '')}`);
+  }, runGit);
+}
+
+async function excludeFromRepo(dir: string, linesFor: (prefix: string) => string[], runGit: RunGit): Promise<string | null> {
   try {
-    if ((await runGit(officeDir, ['rev-parse', '--is-inside-work-tree'])) !== 'true') return null;
-    const prefix = await runGit(officeDir, ['rev-parse', '--show-prefix']);
-    let file = await runGit(officeDir, ['rev-parse', '--git-path', 'info/exclude']);
+    if ((await runGit(dir, ['rev-parse', '--is-inside-work-tree'])) !== 'true') return null;
+    const prefix = await runGit(dir, ['rev-parse', '--show-prefix']);
+    let file = await runGit(dir, ['rev-parse', '--git-path', 'info/exclude']);
     // A WSL floor: git answered with a Linux path.
-    const wsl = process.platform === 'win32' ? parseWslPath(officeDir) : null;
+    const wsl = process.platform === 'win32' ? parseWslPath(dir) : null;
     if (wsl && file.startsWith('/')) file = toWslUnc(wsl.distro, file);
-    else if (!isAbsolute(file)) file = join(officeDir, file);
+    else if (!isAbsolute(file)) file = join(dir, file);
     const current = await readFile(file, 'utf8').catch(() => '');
-    const add = missingExcludeText(current, excludeLines(prefix));
+    const add = missingExcludeText(current, linesFor(prefix));
     if (!add) return file;
     await mkdir(dirname(file), { recursive: true });
     await appendFile(file, add, 'utf8');

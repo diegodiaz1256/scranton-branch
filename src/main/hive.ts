@@ -41,6 +41,8 @@ import {
   type AgentProvider
 } from '../shared/agentProvider';
 import { MCP_CATALOG } from '../shared/mcpCatalog';
+import { ensureGuardedFiles, OFFICE_GUARDED_FILES, WORKTREE_GUARDED_FILES } from './sandboxGuardedFiles';
+import { excludeWorktreeFiles } from './gitExclude';
 import { GENERATED_DOC_NOTICE, PROTOCOL_DIR, protocolFiles } from './protocolDocs';
 import { connectionsPromptLine, envPromptLine, type PromptConnection } from '../shared/agentConnections';
 import type { Access } from '../shared/connectionAccess';
@@ -1072,7 +1074,7 @@ export class HiveManager {
     // committed on every change — a secret written there would be permanent.
     // log.jsonl gets the structured, non-sensitive fields; the dump stays local.
     // usage-alerts.json: which usage-window notices were sent (usageAlerts.ts).
-    const want = ['fleet.json', 'hooks.sock', 'cost-ledger.jsonl', 'crashes/', '.DS_Store', '.mcp.json', 'usage-alerts.json'];
+    const want = ['fleet.json', 'hooks.sock', 'cost-ledger.jsonl', 'crashes/', '.DS_Store', '.mcp.json', '.claude/launch.json', 'usage-alerts.json'];
     let lines: string[] = [];
     if (existsSync(gitignore)) { try { lines = readFileSync(gitignore, 'utf8').split('\n'); } catch { lines = []; } }
     const missing = want.filter((w) => !lines.includes(w));
@@ -1086,11 +1088,9 @@ export class HiveManager {
     // mount ("bwrap: Can't get type of source …/hive/.mcp.json"). With the file
     // in place the sandbox mounts it read-only and never creates or removes it.
     // It declares no servers; agents get theirs through --mcp-config.
-    const mcpJson = join(root, '.mcp.json');
-    // An empty one is a placeholder a sandbox left behind: fill it in.
-    let mcpSize = -1;
-    try { mcpSize = statSync(mcpJson).size; } catch { /* missing */ }
-    if (mcpSize <= 0) { try { writeFileSync(mcpJson, '{ "mcpServers": {} }\n', 'utf8'); } catch { /* next bootstrap */ } }
+    // An empty one is a placeholder a sandbox left behind: filled in. The same
+    // for the other files the sandbox guards (sandboxGuardedFiles.ts).
+    ensureGuardedFiles(root, OFFICE_GUARDED_FILES);
 
     // The hook shim: a dumb pipe between a `claude` hook and our UDS. Refreshed
     // on every bootstrap so it tracks code changes.
@@ -1714,8 +1714,10 @@ export class HiveManager {
       const settingsPath = join(dir, 'settings.json');
       const requireSandbox = await this.sandboxAvailable();
       const creds = this.credentialHomePaths(opts.lockdown ? [] : opts.exposeCredentials);
+      // Placeholders are bubblewrap's (Linux, a WSL floor): only where it runs.
+      if (requireSandbox && !opts.lockdown && !unsandboxed) void this.guardSharedDirs(root, meta.cwd, opts.extraWritableDirs);
       const settings = this.hookSettings(shim, opts.theme, opts.lockdown ? custodianWriteRoots(dir, opts.vaults ?? []) : this.sandboxWritableDirs(meta, dir, root, opts.extraWritableDirs), requireSandbox || !!opts.lockdown, opts.brokerUrl, [...(opts.denyDirs ?? []), ...this.keyHomeDirs(), ...creds.dirs], !!opts.lockdown,
-        { now: this.controlPathsNow(root, meta.cwd), patterns: this.controlPaths(root, meta.cwd) }, creds.files) as { sandbox?: unknown };
+        { now: this.controlPathsNow(root, meta.cwd, [settingsPath]), patterns: this.controlPaths(root, meta.cwd) }, creds.files) as { sandbox?: unknown };
       // Run without sandbox: off, said outright (a project's settings cannot
       // turn it back on for it either). Its permission rules stay.
       if (unsandboxed) settings.sandbox = { enabled: false };
@@ -2054,12 +2056,23 @@ export class HiveManager {
   }
 
   /** controlPaths with `*` spelled out for every agent folder there is now:
-   *  the sandbox's denyWrite takes real paths only. */
-  private controlPathsNow(root: string, cwd?: string): string[] {
+   *  the sandbox's denyWrite takes real paths only.
+   *  In the agents' folders, only the files that exist (or that this spawn is
+   *  about to write: `writing`). For a missing one, Claude Code's sandbox
+   *  creates an empty placeholder on every Bash call, mounts it read-only and
+   *  removes it afterwards. Every agent listed every other agent's control
+   *  files, so one agent's cleanup deleted the placeholder another agent's
+   *  bubblewrap was about to mount ("bwrap: Can't get type of source
+   *  …/agents/<id>/.gemini-hive") and that Bash call failed. A missing control
+   *  stays refused by the Edit(...) rules and the path guard, which take the
+   *  patterns (controlPaths). */
+  private controlPathsNow(root: string, cwd?: string, writing: string[] = []): string[] {
     let ids: string[] = [];
     try { ids = readdirSync(join(root, 'agents'), { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch { /* none yet */ }
     const star = `${sep}*${sep}`;
-    return this.controlPaths(root, cwd).flatMap((p) => p.includes(star) ? ids.map((id) => p.replace(star, `${sep}${id}${sep}`)) : [p]);
+    return this.controlPaths(root, cwd).flatMap((p) => p.includes(star)
+      ? ids.map((id) => p.replace(star, `${sep}${id}${sep}`)).filter((q) => writing.includes(q) || existsSync(q))
+      : [p]);
   }
 
   /** Claude Code settings that route every relevant hook through the shim.
@@ -2075,6 +2088,24 @@ export class HiveManager {
   private sandboxWritableDirs(meta: AgentMeta, dir: string, root: string, extra?: string[]): string[] {
     const out = [dir, root, ...(extra ?? [])].filter((d) => typeof d === 'string' && d.length > 0);
     return Array.from(new Set(out));
+  }
+
+  /** Real files where Claude Code's sandbox would otherwise put placeholders
+   *  (sandboxGuardedFiles.ts), in the folders agents share: the hive root, the
+   *  extra writable folders (the palace) and the agent's worktree under the
+   *  office's worktrees/. Never in the human's own project folder. A file it
+   *  creates in a worktree goes into the repo's .git/info/exclude, never into
+   *  a .gitignore. The files are written before it returns; the promise is
+   *  the exclude's (git), which nobody needs to wait for. */
+  private guardSharedDirs(root: string, cwd: string | undefined, extra: string[] = []): Promise<unknown> {
+    ensureGuardedFiles(root, OFFICE_GUARDED_FILES);
+    for (const d of extra) if (typeof d === 'string' && d.length > 0) ensureGuardedFiles(d, OFFICE_GUARDED_FILES);
+    const worktrees = join(dirname(root), 'worktrees');
+    const rel = cwd ? relative(worktrees, cwd) : '';
+    // A worktree itself (worktrees/<id>), not a folder inside one.
+    if (!cwd || !rel || rel.startsWith('..') || isAbsolute(rel) || /[\\/]/.test(rel)) return Promise.resolve();
+    const made = ensureGuardedFiles(cwd, WORKTREE_GUARDED_FILES);
+    return made.length ? excludeWorktreeFiles(cwd, made) : Promise.resolve();
   }
 
   /** Office skills (shared/skillRequests.ts): <hive>/skills/office.json, the
