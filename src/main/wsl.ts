@@ -133,13 +133,40 @@ export function hasWindowsPath(text: string): boolean {
   return text.includes(':\\') || /[\\/]{2}wsl(?:\.localhost|\$)[\\/]/i.test(text);
 }
 
+/** Output of wsl.exe as text. wsl.exe's own messages are UTF-16LE (with a
+ *  BOM or not), what the Linux side prints is UTF-8: UTF-16 is told apart by
+ *  its NUL high bytes, which plain text never has. Decoding UTF-16 as UTF-8
+ *  garbled every non-ASCII letter ("distribución") and left NULs between
+ *  the rest, so describeWslError's patterns missed localized errors. */
+export function decodeWslOutput(raw: unknown): string {
+  if (typeof raw === 'string') return raw;
+  if (!Buffer.isBuffer(raw)) return raw == null ? '' : String(raw);
+  const utf16 = (raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xfe) || (() => {
+    const n = Math.min(raw.length, 1024) & ~1;
+    let zeros = 0;
+    for (let i = 1; i < n; i += 2) if (raw[i] === 0) zeros++;
+    return n > 0 && zeros * 4 >= n / 2;
+  })();
+  return (utf16 ? raw.toString('utf16le') : raw.toString('utf8')).replace(/^﻿/, '');
+}
+
+/** A failed wsl.exe call with its stderr decoded (decodeWslOutput) into both
+ *  `stderr` and the message, so callers that show `e.message` read words. */
+function wslFailure(err: unknown): Error {
+  const e = (err instanceof Error ? err : new Error(String(err))) as Error & { stderr?: unknown };
+  const text = decodeWslOutput(e.stderr).replace(/\0/g, '').trim();
+  e.stderr = text;
+  if (text) e.message = `${e.message.split(/\r?\n/)[0]}\n${text}`;
+  return e;
+}
+
 /**
  * A failed wsl.exe call as a sentence a person can act on. `raw` is whatever
  * the failure carried (Error, stderr text or Buffer): wsl.exe writes UTF-16, so
  * NULs are stripped before matching. Unknown failures keep their first line.
  */
 export function describeWslError(raw: unknown, distro?: string): string {
-  const decode = (b: unknown): string => (Buffer.isBuffer(b) ? (b.includes(0) ? b.toString('utf16le') : b.toString('utf8')) : String(b ?? ''));
+  const decode = decodeWslOutput;
   let text: string;
   if (raw instanceof Error) {
     const e = raw as Error & { code?: string; stderr?: unknown };
@@ -225,10 +252,10 @@ export function probeInDistro(distro: string, bins: string[], onError?: (message
   const safe = bins.filter((b) => /^[A-Za-z0-9._-]+$/.test(b));
   const script = [...WSL_SETUP, 'for b in "$@"; do printf "%s\\t%s\\n" "$b" "$(command -v "$b" 2>/dev/null)"; done'].join('; ');
   return new Promise((resolve) => {
-    execFile('wsl.exe', ['-d', distro, '--exec', 'bash', '-lc', script, 'bash', ...safe], { timeout: 45000, windowsHide: true }, (err, stdout) => {
+    execFile('wsl.exe', ['-d', distro, '--exec', 'bash', '-lc', script, 'bash', ...safe], { encoding: 'buffer', timeout: 45000, windowsHide: true }, (err, stdout) => {
       const out: Record<string, string | null> = Object.fromEntries(safe.map((b) => [b, null]));
-      if (err) onError?.(describeWslError(err, distro));
-      if (!err) for (const line of String(stdout).split(/\r?\n/)) {
+      if (err) onError?.(describeWslError(wslFailure(err), distro));
+      if (!err) for (const line of stdout.toString('utf8').split(/\r?\n/)) {
         const [b, p] = line.split('\t');
         if (b && b in out) out[b] = p?.trim() || null;
       }
@@ -335,7 +362,11 @@ export function listDistros(): Promise<{ ok: boolean; distros: string[]; error?:
 /** Run a command inside a distro and return its stdout (throws on failure). */
 export function runInDistro(distro: string, cmd: string, args: string[], cwd = '~'): string {
   const c = wslCommand(distro, cwd, cmd, args);
-  return execFileSync(c.file, c.args, { encoding: 'utf8', windowsHide: true, timeout: 30_000 }).trim();
+  try {
+    return execFileSync(c.file, c.args, { encoding: 'buffer', windowsHide: true, timeout: 30_000 }).toString('utf8').trim();
+  } catch (e) {
+    throw wslFailure(e);
+  }
 }
 
 /** runInDistro without blocking: for anything the main process does while
@@ -343,8 +374,8 @@ export function runInDistro(distro: string, cmd: string, args: string[], cwd = '
 export function runInDistroAsync(distro: string, cmd: string, args: string[], cwd = '~'): Promise<string> {
   const c = wslCommand(distro, cwd, cmd, args);
   return new Promise((resolve, reject) => {
-    execFile(c.file, c.args, { encoding: 'utf8', windowsHide: true, timeout: 30_000 }, (err, stdout) => {
-      if (err) reject(err); else resolve(String(stdout).trim());
+    execFile(c.file, c.args, { encoding: 'buffer', windowsHide: true, timeout: 30_000 }, (err, stdout) => {
+      if (err) reject(wslFailure(err)); else resolve(stdout.toString('utf8').trim());
     });
   });
 }

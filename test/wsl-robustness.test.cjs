@@ -44,3 +44,19 @@ test('typed text with a UNC path is translated, plain typing is not', () => {
   assert.equal(hasWindowsPath('a'), false);
   assert.equal(hasWindowsPath('hello world'), false);
 });
+
+test('wsl.exe stderr in UTF-16LE (localized) decodes to readable text', () => {
+  const { decodeWslOutput, describeWslError } = wsl;
+  const es = 'No hay ninguna distribución con el nombre proporcionado.\r\nCódigo de error: Wsl/Service/WSL_E_DISTRO_NOT_FOUND\r\n';
+  const utf16 = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(es, 'utf16le')]);
+  assert.equal(decodeWslOutput(utf16), es);
+  assert.equal(decodeWslOutput(Buffer.from(es, 'utf16le')), es, 'no BOM: told apart by its NUL high bytes');
+  assert.equal(decodeWslOutput(Buffer.from('bash: claude: orden no encontrada\n', 'utf8')), 'bash: claude: orden no encontrada\n');
+  assert.equal(decodeWslOutput('already text'), 'already text');
+  assert.equal(decodeWslOutput(undefined), '');
+  // an Error carrying that stderr: the distro-not-found pattern matches
+  const err = Object.assign(new Error('Command failed: wsl.exe -d Foo'), { stderr: utf16 });
+  assert.match(describeWslError(err, 'Foo'), /was not found/);
+  const unknown = Object.assign(new Error('Command failed'), { code: 1, stderr: Buffer.from('Algo falló en la distribución\r\n', 'utf16le') });
+  assert.match(describeWslError(unknown), /Algo falló en la distribución/);
+});
