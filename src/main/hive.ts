@@ -362,12 +362,40 @@ function sleepSync(ms: number): void {
 }
 
 /** Filesystem- and sort-safe timestamp, e.g. 2026-05-30T14-03-11-123Z. */
-function stamp(): string {
-  return new Date().toISOString().replace(/[:.]/g, '-');
+function stamp(ms = Date.now()): string {
+  return new Date(ms).toISOString().replace(/[:.]/g, '-');
 }
 
 function shortRand(): string {
   return randomBytes(3).toString('hex');
+}
+
+/** Last millisecond a message id was minted at, and the sequence within it. */
+let lastIdMs = 0;
+let idSeq = 0;
+
+/**
+ * A new message id that sorts in the order ids were minted: the time (never
+ * going backwards in this process, even if the clock does), then a fixed-width
+ * sequence within that millisecond, then a random tail against another process
+ * minting in the same millisecond. A random tiebreak alone let two messages
+ * routed in the same millisecond sort in either order, so an agent reading its
+ * inbox by name could take a later "cancel X" before the "do X" it cancels.
+ */
+export function nextMessageId(now = Date.now()): string {
+  const ms = Math.max(now, lastIdMs);
+  idSeq = ms === lastIdMs ? idSeq + 1 : 0;
+  lastIdMs = ms;
+  return `${stamp(ms)}-${idSeq.toString(36).padStart(4, '0')}-${shortRand()}`;
+}
+
+/**
+ * Outbox files in the order they were written: by modification time, then by
+ * name (an agent that writes several in one go usually numbers them). readdir
+ * order is the file system's, not the sender's.
+ */
+export function sendOrder<T extends { name: string; mtimeMs: number }>(files: ReadonlyArray<T>): T[] {
+  return [...files].sort((a, b) => (a.mtimeMs - b.mtimeMs) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
 /** Non-memory files `mempalace mine` must not ingest (Claude Code hooks config,
@@ -2931,7 +2959,7 @@ export class HiveManager {
     const act = (partial.act ?? 'inform') as MessageAct;
     // `id` names the inbox FILE, and an agent writes its own outbox: anything
     // but a plain name (`../../x`) would let it write JSON anywhere main can.
-    const safeId = typeof partial.id === 'string' && SAFE_MSG_ID.test(partial.id) ? partial.id : `${stamp()}-${shortRand()}`;
+    const safeId = typeof partial.id === 'string' && SAFE_MSG_ID.test(partial.id) ? partial.id : nextMessageId();
     return {
       id: safeId,
       conversation: partial.conversation ?? `conv-${shortRand()}`,
@@ -3241,79 +3269,89 @@ export class HiveManager {
     const agentsDir = join(root, 'agents');
     if (!existsSync(agentsDir)) return 0;
     let routed = 0;
+    // Every pending outbox file on the floor, routed oldest first. Ids are
+    // minted as each one is routed (nextMessageId), so this order is the order
+    // they sort in every recipient's inbox: a sender's "cancel X" can never
+    // overtake its "do X", whichever folder or name the file system lists first.
+    const pending: Array<{ id: string; outbox: string; name: string; mtimeMs: number }> = [];
     for (const id of readdirSync(agentsDir)) {
       const outbox = join(agentsDir, id, 'outbox');
       if (!existsSync(outbox)) continue;
-      for (const f of readdirSync(outbox)) {
-        if (!f.endsWith('.json')) continue;
-        const full = join(outbox, f);
+      for (const name of readdirSync(outbox)) {
+        if (!name.endsWith('.json')) continue;
+        let mtimeMs = 0;
+        try { mtimeMs = statSync(join(outbox, name)).mtimeMs; } catch { continue; }
+        pending.push({ id, outbox, name, mtimeMs });
+      }
+    }
+    for (const { id, outbox, name: f } of sendOrder(pending)) {
+      const full = join(outbox, f);
+      try {
+        const raw = readFileSync(full, 'utf8');
+        let partial: Partial<HiveMessage>;
         try {
-          const raw = readFileSync(full, 'utf8');
-          let partial: Partial<HiveMessage>;
-          try {
-            partial = JSON.parse(raw) as Partial<HiveMessage>;
-          } catch {
-            const repaired = repairLiteralLineBreaksInJsonStrings(raw);
-            if (!repaired.changed) {
-              this.appendLog({ kind: 'drop', reason: 'malformed-json', from: id, file: f });
-              try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
-              continue;
-            }
-            try {
-              partial = JSON.parse(repaired.text) as Partial<HiveMessage>;
-            } catch {
-              this.appendLog({ kind: 'drop', reason: 'malformed-json', from: id, file: f });
-              try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
-              continue;
-            }
-            this.appendLog({
-              kind: 'outbox-repair',
-              from: id,
-              file: f,
-              repair: 'literal-line-break'
-            });
-          }
-          // id and from are the harness's (PROTOCOL.md): an agent-chosen id
-          // could collide with another message in the recipient's inbox and
-          // overwrite it, and an agent-chosen from could claim to be god or the
-          // human. The sender is the owner of the outbox; the id is minted here.
-          let msg = this.normalize({ ...partial, id: undefined }, id);
-          msg.from = id;
-          if (typeof partial.from === 'string' && partial.from !== id) {
-            this.appendLog({ kind: 'outbox-from-replaced', from: id, claimed: partial.from.slice(0, 128), id: msg.id });
-          }
-          if (msg.in_reply_to) msg.in_reply_to = this.threadRef(id, msg.to, msg.in_reply_to);
-          const hint = typeof partial.id === 'string' ? partial.id.trim().slice(0, 128) : '';
-          if (hint) {
-            msg.agent_id_hint = hint;
-            this.rememberAgentId(id, hint, msg.id);
-          }
-          // What leaves a custodian is redacted first (criticalConnections.ts);
-          // the archived copy is the redacted one, never the raw text.
-          const out = this.outgoing(msg);
-          // Held for the human's sign-off (a custodian's mail): main keeps the
-          // redacted copy; the raw file goes, and nothing is routed.
-          if (out.hold) {
-            rmSync(full, { force: true });
-            this.appendLog({ kind: 'outbox-held', from: id, id: msg.id, to: msg.to, ...(out.note ? { note: out.note } : {}) });
-            continue;
-          }
-          if (out.note) {
-            msg = out.msg;
-            writeFileSync(join(outbox, '.sent', f), JSON.stringify(msg, null, 2), 'utf8');
-            rmSync(full, { force: true });
-            this.appendLog({ kind: 'outbox-redacted', from: id, id: msg.id, note: out.note });
-            this.routeMessage(msg);
-            routed++;
-            continue;
-          }
-          this.routeMessage(msg);
-          renameSync(full, join(outbox, '.sent', f)); // archive, don't reprocess
-          routed++;
+          partial = JSON.parse(raw) as Partial<HiveMessage>;
         } catch {
-          // malformed file — quarantine so we don't spin on it
-          try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
+          const repaired = repairLiteralLineBreaksInJsonStrings(raw);
+          if (!repaired.changed) {
+            this.appendLog({ kind: 'drop', reason: 'malformed-json', from: id, file: f });
+            try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
+            continue;
+          }
+          try {
+            partial = JSON.parse(repaired.text) as Partial<HiveMessage>;
+          } catch {
+            this.appendLog({ kind: 'drop', reason: 'malformed-json', from: id, file: f });
+            try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
+            continue;
+          }
+          this.appendLog({
+            kind: 'outbox-repair',
+            from: id,
+            file: f,
+            repair: 'literal-line-break'
+          });
         }
+        // id and from are the harness's (PROTOCOL.md): an agent-chosen id
+        // could collide with another message in the recipient's inbox and
+        // overwrite it, and an agent-chosen from could claim to be god or the
+        // human. The sender is the owner of the outbox; the id is minted here.
+        let msg = this.normalize({ ...partial, id: undefined }, id);
+        msg.from = id;
+        if (typeof partial.from === 'string' && partial.from !== id) {
+          this.appendLog({ kind: 'outbox-from-replaced', from: id, claimed: partial.from.slice(0, 128), id: msg.id });
+        }
+        if (msg.in_reply_to) msg.in_reply_to = this.threadRef(id, msg.to, msg.in_reply_to);
+        const hint = typeof partial.id === 'string' ? partial.id.trim().slice(0, 128) : '';
+        if (hint) {
+          msg.agent_id_hint = hint;
+          this.rememberAgentId(id, hint, msg.id);
+        }
+        // What leaves a custodian is redacted first (criticalConnections.ts);
+        // the archived copy is the redacted one, never the raw text.
+        const out = this.outgoing(msg);
+        // Held for the human's sign-off (a custodian's mail): main keeps the
+        // redacted copy; the raw file goes, and nothing is routed.
+        if (out.hold) {
+          rmSync(full, { force: true });
+          this.appendLog({ kind: 'outbox-held', from: id, id: msg.id, to: msg.to, ...(out.note ? { note: out.note } : {}) });
+          continue;
+        }
+        if (out.note) {
+          msg = out.msg;
+          writeFileSync(join(outbox, '.sent', f), JSON.stringify(msg, null, 2), 'utf8');
+          rmSync(full, { force: true });
+          this.appendLog({ kind: 'outbox-redacted', from: id, id: msg.id, note: out.note });
+          this.routeMessage(msg);
+          routed++;
+          continue;
+        }
+        this.routeMessage(msg);
+        renameSync(full, join(outbox, '.sent', f)); // archive, don't reprocess
+        routed++;
+      } catch {
+        // malformed file — quarantine so we don't spin on it
+        try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
       }
     }
     if (routed > 0) this.commit(`hive: routed ${routed} message(s)`);
