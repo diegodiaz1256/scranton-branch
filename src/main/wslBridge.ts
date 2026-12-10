@@ -282,6 +282,9 @@ export class WslBridge {
         if (!settled) { settled = true; clearTimeout(timer); reject(new Error(`the WSL bridge into ${this.distro} stopped (exit ${code}). ${errTail.trim() ? describeWslError(errTail, this.distro) : 'It ended without a message: security software may have stopped it, or node is missing inside the distro.'}`)); }
       });
       createInterface({ input: p.stdout! }).on('line', (line) => {
+        // A line still buffered from a bridge that was killed or replaced must
+        // not touch its successor's ports, counters or connection ids.
+        if (this.proc !== p) return;
         let m: { t: string; c?: number; n?: string; b?: string; ports?: BridgePorts };
         try { m = JSON.parse(line); } catch { return; }
         if (m.t === 'ready' && m.ports) {
