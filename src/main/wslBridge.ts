@@ -173,6 +173,8 @@ export class WslBridge {
    *  resolver per name, the second request replaced the first, whose agent
    *  then waited forever (the orchestrator never started). */
   private pendingListens = new Map<string, Promise<number | string>>();
+  /** How long a new bridge may take to say 'ready'. */
+  startTimeoutMs = 30_000;
 
   constructor(
     readonly distro: string,
@@ -190,7 +192,15 @@ export class WslBridge {
       const p = spawn(inv.file, inv.args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       this.proc = p;
       let settled = false;
-      const timer = setTimeout(() => { if (!settled) { settled = true; reject(new Error(`${describeWslError('timed out', this.distro)} (the bridge into ${this.distro} did not start in 30s)`)); } }, 30_000);
+      // A bridge that never said 'ready' is killed and forgotten: keeping it
+      // (and its rejected promise) refused every later agent until a restart.
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (this.proc === p) { this.proc = null; this.ready = null; this.ports = {}; }
+        try { p.kill(); } catch { /* gone */ }
+        reject(new Error(`${describeWslError('timed out', this.distro)} (the bridge into ${this.distro} did not start in ${Math.round(this.startTimeoutMs / 1000)}s)`));
+      }, this.startTimeoutMs);
       let errTail = '';
       p.stderr?.on('data', (d) => {
         errTail = (errTail + String(d)).slice(-600);
