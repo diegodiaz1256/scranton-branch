@@ -4572,7 +4572,41 @@ function spawnStepsDone(id: string): void {
  *  it can ALSO be invoked by the god-triggered ephemeral-worker watcher (which has
  *  no renderer `evt`). `owner` is the window that should receive this PTY's output
  *  (null → the primary window). Behavior-identical to the prior inline handler. */
-async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebContents | null): Promise<{ ok: boolean; error?: string; cwd?: string; worktreePath?: string; resumeNotFound?: boolean; resumed?: boolean; freshStart?: string; seedPrompt?: string }> {
+type SpawnCoreResult = { ok: boolean; error?: string; cwd?: string; worktreePath?: string; resumeNotFound?: boolean; resumed?: boolean; freshStart?: string; seedPrompt?: string };
+/** pty ids whose worktree was created (or re-entered) by the start in progress. */
+const worktreesThisStart = new Set<string>();
+async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebContents | null): Promise<SpawnCoreResult> {
+  worktreesThisStart.delete(opts.id);
+  let res: SpawnCoreResult;
+  try {
+    res = await spawnAgentCoreRun(opts, owner);
+  } catch (e) {
+    rollbackStartWorktree(opts.id);
+    throw e;
+  }
+  if (!res.ok) rollbackStartWorktree(opts.id);
+  worktreesThisStart.delete(opts.id);
+  return res;
+}
+/** A start that failed after making its worktree: forget it and put the
+ *  worktree through the usual gate (removed when it holds nothing, kept and
+ *  reported when it does). Left in the maps, a retry under the same id saw a
+ *  stale worktreePath while running in the user's checkout. */
+function rollbackStartWorktree(ptyId: string): void {
+  if (!worktreesThisStart.delete(ptyId)) return;
+  if (ptyManager.list().some((p) => p.id === ptyId)) return;
+  const wtPath = worktreePaths.get(ptyId);
+  const origCwd = worktreeOrigins.get(ptyId);
+  const cutFrom = worktreeBases.get(ptyId);
+  worktreePaths.delete(ptyId);
+  worktreeOrigins.delete(ptyId);
+  worktreeBases.delete(ptyId);
+  if (wtPath && origCwd) {
+    console.warn(`[worktree] ${ptyId} did not start; releasing its worktree ${wtPath}`);
+    void finalizeAgentWorktree(wtPath, origCwd, ptyId, cutFrom);
+  }
+}
+async function spawnAgentCoreRun(opts: AgentSpawnOptions, owner: Electron.WebContents | null): Promise<SpawnCoreResult> {
   // ── cwd INGESTION — expand `~` exactly once, here ───────────────────────────
   // This is the single door every agent spawn comes through (`pty:spawn` IPC and
   // the god-triggered ephemeral-worker watcher), so it is where a user-typed
@@ -4767,6 +4801,7 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
           worktreePaths.set(opts.id, wtPath);
           worktreeOrigins.set(opts.id, origCwd);
           worktreeBases.set(opts.id, base);
+          worktreesThisStart.add(opts.id);
           const deps = await linkWorktreeDeps(origCwd, wtPath);
           if (!deps.ok) console.error('[worktree] dependency link failed:', deps.error);
         } else {

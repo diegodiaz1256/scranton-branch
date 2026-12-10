@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
 import { lstat, readdir, rmdir, unlink } from 'node:fs/promises';
 import { openForRead, safeResolve } from './fs';
 import { gitInvocation, parseWslPath, toWslUnc } from './wsl';
@@ -297,6 +298,22 @@ export async function addWorktree(
   cwd: string, wtPath: string, baseRef: string
 ): Promise<{ ok: boolean; error?: string; branch?: string; reused?: boolean }> {
   const branch = agentBranchFor(wtPath);
+  // Already there: a registered worktree at this path on this agent's branch
+  // (an earlier start of the same id that failed after creating it). Re-enter
+  // it; every `worktree add` below would fail on the taken path and the agent
+  // would run unisolated in the user's checkout.
+  const existing = await listWorktrees(cwd);
+  if (Array.isArray(existing)) {
+    const same = (a: string, b: string): boolean => {
+      const n = (p: string): string => resolve(p).replace(/[\\/]+$/, '');
+      return process.platform === 'win32' ? n(a).toLowerCase() === n(b).toLowerCase() : n(a) === n(b);
+    };
+    const hit = existing.find((w) => same(w.path, wtPath));
+    if (hit) {
+      if (hit.branch === branch && existsSync(wtPath)) return { ok: true, branch, reused: true };
+      return { ok: false, error: `${wtPath} is already a worktree on ${hit.branch ?? 'a detached HEAD'}` };
+    }
+  }
   const fresh = await runGit(cwd, ['worktree', 'add', wtPath, '-b', branch, baseRef]);
   if (fresh.ok) return { ok: true, branch };
   const exists = await runGit(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);

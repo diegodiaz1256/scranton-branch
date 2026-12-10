@@ -90,3 +90,32 @@ test('addWorktree reuses an existing agent branch instead of checking out the ba
   assert.equal(git(wt, 'rev-parse', '--abbrev-ref', 'HEAD'), first.branch);
   assert.ok(fs.existsSync(path.join(wt, 'w.txt')), 'the earlier work is on the reused branch');
 });
+
+test('a worktree left registered at the same path on the agent branch is re-entered', async (t) => {
+  // A start that failed after creating it, then a retry under the same id:
+  // every `worktree add` fails on the taken path, and the agent used to run
+  // unisolated in the user's checkout.
+  const { base, repo: r } = repo(t);
+  const wt = path.join(base, 'worker-req2');
+  const first = await addWorktree(r, wt, 'main');
+  assert.equal(first.ok, true, first.error);
+  const again = await addWorktree(r, wt, 'main');
+  assert.equal(again.ok, true, again.error);
+  assert.equal(again.reused, true);
+  assert.equal(again.branch, first.branch);
+});
+
+test('a path registered on another branch is refused, not silently shared', async (t) => {
+  const { base, repo: r } = repo(t);
+  const wt = path.join(base, 'worker-req3');
+  git(r, 'worktree', 'add', '-q', '-b', 'someone-else', wt);
+  const res = await addWorktree(r, wt, 'main');
+  assert.equal(res.ok, false);
+  assert.match(res.error, /someone-else/);
+});
+
+test('a start that fails releases the worktree it made', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  assert.match(src, /if \(!res\.ok\) rollbackStartWorktree\(opts\.id\);/);
+  assert.match(src, /worktreesThisStart\.add\(opts\.id\);/);
+});
