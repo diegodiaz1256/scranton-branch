@@ -37,7 +37,15 @@ const net = require('net');
 const listeners = JSON.parse(process.argv[1]);
 const socks = new Map();
 let next = 1;
-const out = (m) => process.stdout.write(JSON.stringify(m) + '\n');
+// stdout is a pipe to the app: when it is full, stop reading the agents'
+// sockets until it drains, instead of buffering without bound in memory.
+let paused = false;
+const out = (m) => {
+  if (process.stdout.write(JSON.stringify(m) + '\n') || paused) return;
+  paused = true;
+  for (const s of socks.values()) s.pause();
+  process.stdout.once('drain', () => { paused = false; for (const s of socks.values()) s.resume(); });
+};
 const bound = new Map();
 const listen = (l, cb) => {
   // Asked again for a listener this bridge already has (the app lost track
@@ -48,6 +56,7 @@ const listen = (l, cb) => {
   const srv = net.createServer((s) => {
     const c = next++;
     socks.set(c, s);
+    if (paused) s.pause();
     out({ t: 'o', c, n: l.name });
     s.on('data', (d) => out({ t: 'd', c, b: d.toString('base64') }));
     s.on('close', () => { if (socks.delete(c)) out({ t: 'x', c }); });
@@ -77,6 +86,7 @@ const rl = require('readline').createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   let m; try { m = JSON.parse(line); } catch { return; }
   if (m.t === 'listen') { listen(m, (p) => out({ t: 'listening', n: m.name, p })); return; }
+  if (m.t === 'ping') { out({ t: 'pong', id: m.id }); return; }
   const s = socks.get(m.c);
   if (!s) return;
   if (m.t === 'd') s.write(Buffer.from(m.b, 'base64'));
@@ -115,6 +125,7 @@ export class TargetConn {
   private sent = false;
   private received = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private paused = false;
 
   constructor(
     private readonly dial: () => Socket,
@@ -128,6 +139,7 @@ export class TargetConn {
     let s: Socket;
     try { s = this.dial(); } catch { this.dialFailed(); return; }
     this.sock = s;
+    if (this.paused) s.pause();
     s.on('connect', () => {
       if (this.sock !== s) return;
       this.connected = true;
@@ -181,6 +193,10 @@ export class TargetConn {
     this.ending = true;
     if (this.connected && this.sock) this.sock.end();
   }
+
+  /** Stop reading from the Windows service (the bridge's stdin is full) / go on. */
+  pause(): void { this.paused = true; this.sock?.pause(); }
+  resume(): void { this.paused = false; this.sock?.resume(); }
 
   /** The bridge is gone: drop the connection without reporting it. */
   destroy(): void {
@@ -238,6 +254,16 @@ export class WslBridge {
   hookWindowMs = 30_000;
   hookAlertCooldownMs = 10 * 60_000;
   private hookEvents: Array<{ at: number; ok: boolean }> = [];
+  /** A bridge whose wsl.exe is alive but that no longer answers (a hung VM,
+   *  a stuck pipe) is not an exit, so nothing relaunched it: agents' hooks
+   *  went unanswered until the app restarted. Every heartbeatMs the bridge
+   *  is pinged; with no line from it for heartbeatTimeoutMs, it is killed,
+   *  and its exit relaunches it on the same ports. */
+  heartbeatMs = 15_000;
+  heartbeatTimeoutMs = 20_000;
+  private heartbeat: ReturnType<typeof setInterval> | null = null;
+  /** The bridge's stdin is full: the Windows sockets wait for it to drain. */
+  private stdinFull = false;
   private lastHookAlertAt = 0;
 
   constructor(
@@ -269,6 +295,7 @@ export class WslBridge {
         try { p.kill(); } catch { /* gone */ }
         reject(new Error(`${describeWslError('timed out', this.distro)} (the bridge into ${this.distro} did not start in ${Math.round(this.startTimeoutMs / 1000)}s)`));
       }, this.startTimeoutMs);
+      let lastSeen = Date.now();
       let errTail = '';
       p.stderr?.on('data', (d) => {
         errTail = (errTail + String(d)).slice(-600);
@@ -291,6 +318,8 @@ export class WslBridge {
         }
         for (const s of this.socks.values()) s.destroy();
         this.socks.clear();
+        this.stopHeartbeat();
+        this.stdinFull = false;
         this.proc = null;
         this.ready = null; // next start() launches a fresh one
         this.ports = {};
@@ -304,6 +333,7 @@ export class WslBridge {
         // A line still buffered from a bridge that was killed or replaced must
         // not touch its successor's ports, counters or connection ids.
         if (this.proc !== p) return;
+        lastSeen = Date.now();
         let m: { t: string; c?: number; n?: string; b?: string; ports?: BridgePorts };
         try { m = JSON.parse(line); } catch { return; }
         if (m.t === 'ready' && m.ports) {
@@ -320,6 +350,7 @@ export class WslBridge {
           for (const [n, port] of Object.entries(m.ports)) this.remember(n, port);
           this.everReady = true;
           this.relaunches = 0;
+          this.startHeartbeat(p, () => lastSeen, (t) => { lastSeen = t; });
           if (!settled) { settled = true; clearTimeout(timer); resolve(m.ports); }
         } else if (m.t === 'listening' && m.n) {
           const p = (m as { p?: number | string }).p ?? 'failed';
@@ -438,7 +469,46 @@ export class WslBridge {
   }
 
   private send(m: unknown): void {
-    try { this.proc?.stdin?.write(JSON.stringify(m) + '\n'); } catch { /* bridge gone */ }
+    const stdin = this.proc?.stdin;
+    if (!stdin) return;
+    try {
+      if (stdin.write(JSON.stringify(m) + '\n') || this.stdinFull) return;
+    } catch { return; /* bridge gone */ }
+    // Full: what the Windows services send waits in their sockets, not in
+    // this process's memory, until the bridge has read what it has.
+    this.stdinFull = true;
+    for (const s of this.socks.values()) s.pause();
+    stdin.once('drain', () => {
+      this.stdinFull = false;
+      for (const s of this.socks.values()) s.resume();
+    });
+  }
+
+  /** Ping the running bridge `p`; kill it when it has said nothing for
+   *  heartbeatTimeoutMs. A tick that came late (the computer slept) starts
+   *  the count again instead of reading the sleep as a hang. */
+  private startHeartbeat(p: ChildProcess, seen: () => number, reset: (t: number) => void): void {
+    this.stopHeartbeat();
+    let lastTick = Date.now();
+    let n = 0;
+    this.heartbeat = setInterval(() => {
+      if (this.proc !== p) { this.stopHeartbeat(); return; }
+      const now = Date.now();
+      if (now - lastTick > this.heartbeatMs * 3) reset(now);
+      lastTick = now;
+      if (now - seen() > this.heartbeatTimeoutMs) {
+        this.log(`[wsl-bridge ${this.distro}] no answer for ${Math.round((now - seen()) / 1000)}s: killing it to relaunch`);
+        this.stopHeartbeat();
+        try { p.kill(); } catch { /* gone */ }
+        return;
+      }
+      this.send({ t: 'ping', id: ++n });
+    }, this.heartbeatMs);
+    this.heartbeat.unref?.();
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeat) { clearInterval(this.heartbeat); this.heartbeat = null; }
   }
 
   private open(c: number, name: string): void {
@@ -453,6 +523,7 @@ export class WslBridge {
         ...(name === 'hooks' ? { failed: () => this.hookEvent(false), answered: () => this.hookEvent(true) } : {})
       }
     );
+    if (this.stdinFull) s.pause();
     this.socks.set(c, s);
   }
 
@@ -473,6 +544,8 @@ export class WslBridge {
 
   stop(): void {
     this.stopped = true;
+    this.stopHeartbeat();
+    this.stdinFull = false;
     if (this.relaunchTimer) { clearTimeout(this.relaunchTimer); this.relaunchTimer = null; }
     for (const s of this.socks.values()) s.destroy();
     this.socks.clear();
