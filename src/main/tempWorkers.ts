@@ -80,6 +80,32 @@ export function restartedTempOrder(objective: string, boss: string): string {
     + `${objective.trim()}\n\n[WORKER COMPLETION] When finished, signal done by sending ONE outbox message to ${boss} with "act":"done" and a short result summary. Do NOT push to any remote.`;
 }
 
+/** True when the spawn arguments already ask the CLI to continue a session
+ *  (`--resume`, `--continue`, agy's `--conversation`, Crush's `--session`,
+ *  Codex's `resume` subcommand): main did not have to add a resume of its own,
+ *  so `resumed` is not reported, but the conversation is there. */
+export function argsResume(args: readonly string[] | undefined): boolean {
+  if (!args?.length) return false;
+  if (args[0] === 'resume') return true;
+  return args.some((a) => /^--(resume|continue|conversation|session)(=|$)/.test(a));
+}
+
+/** True when the temp's work order (conversation `worker-<reqId>`) is still
+ *  unread in its inbox: a fresh session reads it on its own, so re-sending it
+ *  would only make two copies of the job. Unreadable means "no". */
+export function hasUnreadOrder(agentDir: string, reqId: string): boolean {
+  const inbox = join(agentDir, 'inbox');
+  let files: string[];
+  try { files = readdirSync(inbox).filter((f) => f.endsWith('.json')); } catch { return false; }
+  for (const f of files) {
+    try {
+      const msg = JSON.parse(readFileSync(join(inbox, f), 'utf8')) as Record<string, unknown>;
+      if (msg.conversation === `worker-${reqId}`) return true;
+    } catch { /* skip unreadable */ }
+  }
+  return false;
+}
+
 /** Why `requester` may NOT archive agent `id` through archive-requests, or
  *  null when it may: only a temp it started itself. `requester` unset is the
  *  orchestrator (the hive's archive-requests/), which owns the temps it hired

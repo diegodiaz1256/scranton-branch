@@ -58,5 +58,38 @@ test('a temp back in a fresh session gets its task again, marked as a restart', 
 
 test('pty:spawn re-sends the task only when the session was not resumed', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
-  assert.match(src, /if \(res\.ok && tempId && temp && res\.resumed !== true\) redeliverTempOrder\(tempId, temp\);/);
+  assert.match(src, /if \(res\.ok && tempId && temp && res\.resumed !== true && !callerResumes\) redeliverTempOrder\(tempId, temp\);/);
+});
+
+test('caller args that already continue a session count as resumed', () => {
+  const { argsResume } = loadTs('src/main/tempWorkers.ts');
+  assert.equal(argsResume(['--resume', 'abc']), true);
+  assert.equal(argsResume(['--resume=abc']), true);
+  assert.equal(argsResume(['--continue']), true);
+  assert.equal(argsResume(['--conversation', 'x']), true);
+  assert.equal(argsResume(['resume', '--last']), true);
+  assert.equal(argsResume(['--model', 'opus']), false);
+  assert.equal(argsResume(['-c', 'model=x']), false);
+  assert.equal(argsResume(undefined), false);
+});
+
+test('a work order still unread in the inbox is not re-sent', (t) => {
+  const { hasUnreadOrder } = loadTs('src/main/tempWorkers.ts');
+  const os = require('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'temp-inbox-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.equal(hasUnreadOrder(dir, 'r1'), false);
+  fs.mkdirSync(path.join(dir, 'inbox', '.done'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'inbox', '.done', 'a.json'), JSON.stringify({ conversation: 'worker-r1' }));
+  assert.equal(hasUnreadOrder(dir, 'r1'), false, 'a filed order is read');
+  fs.writeFileSync(path.join(dir, 'inbox', 'b.json'), JSON.stringify({ conversation: 'worker-r1' }));
+  assert.equal(hasUnreadOrder(dir, 'r1'), true);
+  assert.equal(hasUnreadOrder(dir, 'r2'), false);
+});
+
+test('a legacy temp with no recorded task is neither re-sent nor reported', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const fn = src.slice(src.indexOf('function redeliverTempOrder('));
+  assert.match(fn, /if \(!objective\) return;/);
+  assert.ok(fn.indexOf('if (!objective) return;') < fn.indexOf('informOwner('));
 });

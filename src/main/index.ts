@@ -185,7 +185,7 @@ import { appendWorkLog, terminalTail, workerExitNotice, workLogLine, type WorkLo
 import { WorkSwitchClearer } from './workSwitch';
 import { detectWorkSwitches } from '../shared/workSwitch';
 import { clearCommandForProvider } from '../shared/providerAutomation';
-import { latestDone, archiveRequestProblem, legacyTemps, tempRevival, restartedTempOrder } from './tempWorkers';
+import { latestDone, archiveRequestProblem, legacyTemps, tempRevival, restartedTempOrder, argsResume, hasUnreadOrder } from './tempWorkers';
 import { agentTempProblem, changedAccess, cloneProblem, inheritedAccess, parseAnswerer, tempQuotaOf, tempsAtOnce, withoutAccess, type AccessConfig, type Answerer } from '../shared/agentTemps';
 import { FreezeMonitor, instrumentEvents, instrumentIpc, instrumentTimers, type FreezeEntry } from './freezeLog';
 import { bothEnv } from '../shared/envName';
@@ -4364,6 +4364,8 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
   delete opts.baseRef;
   const adoptLate = opts.adoptLate === true;
   delete opts.adoptLate;
+  // The caller's own args, before the core adds any resume flag of its own.
+  const callerResumes = argsResume(opts.args);
   // Record the spawning window as the PTY's owner so its output routes ONLY back
   // to that floor, then run the shared spawn core.
   const owner = BrowserWindow.fromWebContents(evt.sender)?.webContents ?? null;
@@ -4440,7 +4442,7 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
         });
         console.log(`[worker] restored temp ${tempId} is tracked again (pty ${opts.id})`);
       }
-      if (res.ok && tempId && temp && res.resumed !== true ) redeliverTempOrder(tempId, temp);
+      if (res.ok && tempId && temp && res.resumed !== true && !callerResumes) redeliverTempOrder(tempId, temp);
       return res;
     })
     .then((res) => {
@@ -4500,18 +4502,24 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
 function redeliverTempOrder(tempId: string, temp: TempHiring): void {
   const boss = temp.hiredBy === 'agent' && temp.parent ? temp.parent : 'god';
   const objective = temp.objective?.trim();
+  // A temp from before objectives were recorded (legacyTemps): nothing to
+  // re-send, and nothing new to tell anyone.
+  if (!objective) return;
+  // Its order was never read: the fresh session finds it in the inbox.
+  const root = hive.root();
+  if (root && hasUnreadOrder(join(root, 'agents', tempId), temp.reqId)) {
+    console.log(`[worker] ${tempId} restarted in a fresh session; its task is still unread, not re-sent`);
+    return;
+  }
   try {
-    if (objective) {
-      hive.send({ to: tempId, conversation: `worker-${temp.reqId}`, act: 'request', subject: 'Restarted: your task again', body: restartedTempOrder(objective, boss) }, boss);
-    }
+    hive.send({ to: tempId, conversation: `worker-${temp.reqId}`, act: 'request', subject: 'Restarted: your task again', body: restartedTempOrder(objective, boss) }, boss);
     informOwner(
       temp.hiredBy === 'agent' ? temp.parent : undefined,
       `[temp restarted — fresh session] ${tempId}`,
-      `${tempId} was started again without its earlier conversation (context lost). `
-      + (objective ? 'Its task was sent to it again; it will check its branch for what it already did.' : 'No task was recorded for it, so it has nothing to do until you send one.'),
+      `${tempId} was started again without its earlier conversation (context lost). Its task was sent to it again; it will check its branch for what it already did.`,
       temp.slack
     );
-    console.log(`[worker] ${tempId} restarted in a fresh session; ${objective ? 'task re-sent' : 'no task recorded'}`);
+    console.log(`[worker] ${tempId} restarted in a fresh session; task re-sent`);
   } catch (e) {
     console.error('[worker] re-sending a restarted temp\'s task failed:', e);
   }
