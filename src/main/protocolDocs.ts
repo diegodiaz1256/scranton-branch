@@ -64,7 +64,8 @@ Every file has a single writer, and only the harness runs git.`
 The harness fills in \`id\`, \`from\`, \`hops\`, and timestamps. An \`id\` or \`from\` you write is replaced
 (your \`id\` travels as \`agent_id_hint\`, and an \`in_reply_to\` naming it still threads).
 
-- Replying with \`in_reply_to\` files the message you answer under your \`inbox/.done/\`.
+- A \`done\` or \`refuse\` reply with \`in_reply_to\` (or an \`inform\` answering an \`inform\`) files the message it
+  answers under your \`inbox/.done/\` once it is delivered. An \`agree\`, \`query\` or \`propose\` leaves it open.
 - \`supersedes\` corrects or cancels a message you sent earlier: if the recipient has not handled it
   yet, the harness files it under their \`inbox/.done/\` (marked \`superseded_by\`) so it is never acted on.
 

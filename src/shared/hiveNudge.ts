@@ -81,7 +81,7 @@ export function inboxNudgeText(mail: ReadonlyArray<string | NudgeMail>): string 
   const shown = ordered.slice(0, NUDGE_LIST_MAX).map((m, i) => `${i + 1}) ${nudgeLine(m)}`);
   const more = ordered.length > NUDGE_LIST_MAX ? `; +${ordered.length - NUDGE_LIST_MAX} more in the folder` : '';
   const named = shown.length ? `, oldest first: ${shown.join('; ')}${more}` : '';
-  return `${NUDGE_HEAD}${named}. ${INBOX_RULES} Move each handled message to inbox/.done/ (a reply with in_reply_to files it for you). Your inbox directory is authoritative: work everything still pending in it, and if a named id is already in inbox/.done/ you handled it on an earlier turn and can ignore that one. Act autonomously; only message god if you genuinely need a decision.`;
+  return `${NUDGE_HEAD}${named}. ${INBOX_RULES} Move each handled message to inbox/.done/ (a done or refuse reply with in_reply_to files it for you; an agree or a question does not). Your inbox directory is authoritative: work everything still pending in it, and if a named id is already in inbox/.done/ you handled it on an earlier turn and can ignore that one. Act autonomously; only message god if you genuinely need a decision.`;
 }
 
 /**

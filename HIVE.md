@@ -119,7 +119,7 @@ LISP syntax. Seven semantic fields:
 Anti-livelock rules: only `request`/`query`/`propose` obligate a reply (pure
 `inform`/`done` are terminal); every reply increments `hops`; past a hop cap the
 god agent escalates instead of letting two agents loop forever. A handled message
-moves to `inbox/.done/`, so it is not seen again; a reply whose `in_reply_to`
+moves to `inbox/.done/`, so it is not seen again; a delivered `done`/`refuse` reply whose `in_reply_to`
 names a message in the replier's inbox moves it there, and `supersedes` files the
 sender's earlier message if it is still unread.
 
@@ -217,7 +217,7 @@ is the primary control surface — tune the prompt, not the code.
 | `index.lock` corruption | Single committer (main process), retry+backoff, stale-lock cleanup |
 | Infinite Stop-hook loop | `Stop` never blocks for mail; `hops` cap |
 | Two agents ping-ponging | Only request/query/propose obligate replies; hop cap → god escalates |
-| Reprocessing messages | Processed messages move to `inbox/.done/` (a reply or a `supersedes` files them too) |
+| Reprocessing messages | Processed messages move to `inbox/.done/` (a `done`/`refuse` reply or a `supersedes` files them too) |
 | `memory.md` unbounded growth | Phase 3 reflection/summarization |
 | Modifying the user's repo with hooks | Write hooks to `<cwd>/.claude/settings.local.json` (gitignored convention) |
 

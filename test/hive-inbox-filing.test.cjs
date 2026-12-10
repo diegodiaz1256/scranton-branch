@@ -50,6 +50,34 @@ test('replying to a message files it out of the replier\'s inbox', async (t) => 
   assert.ok(hive.logTail(50).some((e) => e.kind === 'inbox-filed-on-reply' && e.id === asked.id));
 });
 
+test('an agree, query or propose in reply leaves the request open', async (t) => {
+  const { hive, write } = await floor(t);
+  const asked = hive.send({ to: 'worker-1', act: 'request', subject: 'ship it' }, 'god-1');
+  for (const act of ['agree', 'query', 'propose']) {
+    write('worker-1', { to: 'god', act, subject: `re: ${act}`, in_reply_to: asked.id });
+  }
+  assert.deepEqual(hive.inbox('worker-1').map((m) => m.id), [asked.id], 'still pending: the work is not done');
+  write('worker-1', { to: 'god', act: 'refuse', subject: 'cannot', in_reply_to: asked.id });
+  assert.equal(hive.inbox('worker-1').length, 0, 'a refuse closes it');
+});
+
+test('an inform answering an inform files it; an inform answering a request does not', async (t) => {
+  const { hive, write } = await floor(t);
+  const fyi = hive.send({ to: 'worker-1', act: 'inform', subject: 'fyi' }, 'god-1');
+  const asked = hive.send({ to: 'worker-1', act: 'request', subject: 'do it' }, 'god-1');
+  write('worker-1', { to: 'god', act: 'inform', subject: 'noted', in_reply_to: fyi.id });
+  write('worker-1', { to: 'god', act: 'inform', subject: 'progress', in_reply_to: asked.id });
+  assert.deepEqual(hive.inbox('worker-1').map((m) => m.id), [asked.id]);
+});
+
+test('a reply that reached no one files nothing', async (t) => {
+  const { hive, write } = await floor(t);
+  const asked = hive.send({ to: 'worker-1', act: 'request', subject: 'do it' }, 'god-1');
+  // An unknown recipient: dropped and bounced to god, not delivered.
+  write('worker-1', { to: 'nobody-here', act: 'done', subject: 'done', in_reply_to: asked.id });
+  assert.deepEqual(hive.inbox('worker-1').map((m) => m.id), [asked.id]);
+});
+
 test('supersedes files the sender\'s unread earlier message at the recipient', async (t) => {
   const { hive, write, done, agentDir } = await floor(t);
   write('god-1', { id: 'order-1', to: 'worker-1', act: 'request', subject: 'do X' });

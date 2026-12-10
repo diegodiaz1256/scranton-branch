@@ -2965,7 +2965,11 @@ export class HiveManager {
    * why. Only a plain message id, only when it is still pending, and only when
    * `from` (if given) sent it. False when nothing moved. Never throws.
    */
-  private fileInboxMessage(agentId: string, msgId: string, opts: { from?: string; mark?: Partial<HiveMessage> } = {}): boolean {
+  private fileInboxMessage(
+    agentId: string,
+    msgId: string,
+    opts: { from?: string; mark?: Partial<HiveMessage>; when?: (msg: HiveMessage) => boolean } = {}
+  ): boolean {
     if (!SAFE_MSG_ID.test(msgId) || !SAFE_MSG_ID.test(agentId)) return false;
     const inbox = join(this.agentDir(agentId), 'inbox');
     const src = join(inbox, `${msgId}.json`);
@@ -2973,6 +2977,7 @@ export class HiveManager {
       if (!existsSync(src)) return false;
       const msg = JSON.parse(readFileSync(src, 'utf8')) as HiveMessage;
       if (opts.from && msg.from !== opts.from) return false;
+      if (opts.when && !opts.when(msg)) return false;
       mkdirSync(join(inbox, '.done'), { recursive: true });
       const dest = join(inbox, '.done', `${msgId}.json`);
       if (opts.mark) {
@@ -3033,7 +3038,25 @@ export class HiveManager {
     return msg;
   }
 
-  private routeMessage(msg: HiveMessage): void {
+  /**
+   * File the message a routed reply answers, out of the replier's inbox. Only a
+   * reply that closes it: a `done` or `refuse`, or an `inform` answering an
+   * `inform`. An `agree`, a `query` or a `propose` in reply leaves the request
+   * open, and filing it would hide unfinished work from the resume, the wake
+   * watchdog and settleInbox. Only once the reply was delivered somewhere: a
+   * held, bounced or dropped reply answered no one.
+   */
+  private fileAnswered(reply: HiveMessage, delivered: string[]): void {
+    if (!reply.in_reply_to || delivered.length === 0) return;
+    const closes = (orig: HiveMessage): boolean => reply.act === 'done' || reply.act === 'refuse'
+      || (reply.act === 'inform' && orig.act === 'inform');
+    if (this.fileInboxMessage(reply.from, reply.in_reply_to, { when: closes })) {
+      this.appendLog({ kind: 'inbox-filed-on-reply', agentId: reply.from, id: reply.in_reply_to, act: reply.act });
+    }
+  }
+
+  /** Route one message; returns the agents that took it (after any re-route). */
+  private routeMessage(msg: HiveMessage): string[] {
     const reg = this.registry();
     const godId = reg.godId ?? 'god';
     // The hive has no separate human-approval queue — approvals are native to
@@ -3184,6 +3207,7 @@ export class HiveManager {
     // Main-process observer (e.g. the closing-time controller watching for the
     // team's ACKs and the god's COMPLETE). Best-effort, never breaks routing.
     try { this.routedObserver?.(msg, targets, delivered); } catch { /* observer error */ }
+    return delivered;
   }
 
   /** Observer invoked for EVERY routed message with its resolved targets and
@@ -3342,14 +3366,7 @@ export class HiveManager {
         if (typeof partial.from === 'string' && partial.from !== id) {
           this.appendLog({ kind: 'outbox-from-replaced', from: id, claimed: partial.from.slice(0, 128), id: msg.id });
         }
-        if (msg.in_reply_to) {
-          msg.in_reply_to = this.threadRef(id, msg.to, msg.in_reply_to);
-          // Answering a message is handling it: file it for the sender, so the
-          // inbox (and the roster's backlog) holds only what is still open.
-          if (this.fileInboxMessage(id, msg.in_reply_to)) {
-            this.appendLog({ kind: 'inbox-filed-on-reply', agentId: id, id: msg.in_reply_to });
-          }
-        }
+        if (msg.in_reply_to) msg.in_reply_to = this.threadRef(id, msg.to, msg.in_reply_to);
         // `supersedes` may name the sender's own label for its earlier message.
         if (msg.supersedes) msg.supersedes = this.threadRef(id, msg.to, msg.supersedes);
         const hint = typeof partial.id === 'string' ? partial.id.trim().slice(0, 128) : '';
@@ -3372,11 +3389,11 @@ export class HiveManager {
           writeFileSync(join(outbox, '.sent', f), JSON.stringify(msg, null, 2), 'utf8');
           rmSync(full, { force: true });
           this.appendLog({ kind: 'outbox-redacted', from: id, id: msg.id, note: out.note });
-          this.routeMessage(msg);
+          this.fileAnswered(msg, this.routeMessage(msg));
           routed++;
           continue;
         }
-        this.routeMessage(msg);
+        this.fileAnswered(msg, this.routeMessage(msg));
         renameSync(full, join(outbox, '.sent', f)); // archive, don't reprocess
         routed++;
       } catch {
