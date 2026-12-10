@@ -69,7 +69,8 @@ export interface GuardPolicy {
 export const AGENT_CONTROL_FILES: readonly string[] = [
   'settings.json', 'mcp.json', '.codex/config.toml', '.gemini-hive',
   '.pi-agent/extensions', '.pi-agent/extensions.json',
-  '.opencode/plugin', '.opencode/plugins', '.opencode/opencode.json'
+  '.opencode/plugin', '.opencode/plugins', '.opencode/tool', '.opencode/tools',
+  '.opencode/opencode.json', '.opencode/opencode.jsonc'
 ];
 
 /** True when `p` is `pattern` or inside it; `*` matches one whole folder name. */

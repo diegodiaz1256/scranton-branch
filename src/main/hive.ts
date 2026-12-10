@@ -41,8 +41,7 @@ import {
   type AgentProvider
 } from '../shared/agentProvider';
 import { MCP_CATALOG } from '../shared/mcpCatalog';
-import { ensureGuardedFiles, OFFICE_GUARDED_FILES, WORKTREE_GUARDED_FILES } from './sandboxGuardedFiles';
-import { excludeWorktreeFiles } from './gitExclude';
+import { ensureGuardedFiles, OFFICE_GUARDED_FILES } from './sandboxGuardedFiles';
 import { GENERATED_DOC_NOTICE, PROTOCOL_DIR, protocolFiles } from './protocolDocs';
 import { connectionsPromptLine, envPromptLine, type PromptConnection } from '../shared/agentConnections';
 import type { Access } from '../shared/connectionAccess';
@@ -1715,7 +1714,7 @@ export class HiveManager {
       const requireSandbox = await this.sandboxAvailable();
       const creds = this.credentialHomePaths(opts.lockdown ? [] : opts.exposeCredentials);
       // Placeholders are bubblewrap's (Linux, a WSL floor): only where it runs.
-      if (requireSandbox && !opts.lockdown && !unsandboxed) void this.guardSharedDirs(root, meta.cwd, opts.extraWritableDirs);
+      if (requireSandbox && !opts.lockdown && !unsandboxed) this.guardSharedDirs(root, opts.extraWritableDirs);
       const settings = this.hookSettings(shim, opts.theme, opts.lockdown ? custodianWriteRoots(dir, opts.vaults ?? []) : this.sandboxWritableDirs(meta, dir, root, opts.extraWritableDirs), requireSandbox || !!opts.lockdown, opts.brokerUrl, [...(opts.denyDirs ?? []), ...this.keyHomeDirs(), ...creds.dirs], !!opts.lockdown,
         { now: this.controlPathsNow(root, meta.cwd, [settingsPath]), patterns: this.controlPaths(root, meta.cwd) }, creds.files) as { sandbox?: unknown };
       // Run without sandbox: off, said outright (a project's settings cannot
@@ -2091,21 +2090,25 @@ export class HiveManager {
   }
 
   /** Real files where Claude Code's sandbox would otherwise put placeholders
-   *  (sandboxGuardedFiles.ts), in the folders agents share: the hive root, the
-   *  extra writable folders (the palace) and the agent's worktree under the
-   *  office's worktrees/. Never in the human's own project folder. A file it
-   *  creates in a worktree goes into the repo's .git/info/exclude, never into
-   *  a .gitignore. The files are written before it returns; the promise is
-   *  the exclude's (git), which nobody needs to wait for. */
-  private guardSharedDirs(root: string, cwd: string | undefined, extra: string[] = []): Promise<unknown> {
+   *  (sandboxGuardedFiles.ts), in the office's own folders that agents share:
+   *  the hive root and the extra writable folders (the palace).
+   *
+   *  Known limits, on purpose:
+   *  - Nothing is written into a project checkout, an agent's worktree
+   *    included: a worktree's .git/info/exclude is the repository's shared
+   *    one, so excluding an .mcp.json there would hide the human's own in
+   *    their main checkout. A worktree keeps the race between one agent's
+   *    parallel Bash calls.
+   *  - Agents that share a cwd without a worktree still share the sandbox's
+   *    placeholders there: <cwd>/.mcp.json, .claude/launch.json and
+   *    .claude/settings*.json. The last two stay in denyWrite even when
+   *    missing (controlPaths): a settings.local.json an agent wrote would widen
+   *    the next session's sandbox, so that race is the price of security.
+   *  - An agent started before this ran keeps its old settings (and denyWrite
+   *    list) until it is restarted. */
+  private guardSharedDirs(root: string, extra: string[] = []): void {
     ensureGuardedFiles(root, OFFICE_GUARDED_FILES);
     for (const d of extra) if (typeof d === 'string' && d.length > 0) ensureGuardedFiles(d, OFFICE_GUARDED_FILES);
-    const worktrees = join(dirname(root), 'worktrees');
-    const rel = cwd ? relative(worktrees, cwd) : '';
-    // A worktree itself (worktrees/<id>), not a folder inside one.
-    if (!cwd || !rel || rel.startsWith('..') || isAbsolute(rel) || /[\\/]/.test(rel)) return Promise.resolve();
-    const made = ensureGuardedFiles(cwd, WORKTREE_GUARDED_FILES);
-    return made.length ? excludeWorktreeFiles(cwd, made) : Promise.resolve();
   }
 
   /** Office skills (shared/skillRequests.ts): <hive>/skills/office.json, the
@@ -2224,7 +2227,7 @@ export class HiveManager {
     // (patterns, so an agent hired later is covered; the rule also follows a
     // symlink to them). Verified on claude 2.1.310 in bypass mode.
     const slash = (p: string) => this.forAgent(p).replace(/\\/g, '/');
-    const controlDeny = this.winAgents() ? [] : controls.patterns.map((p) => `Edit(/${slash(p)}${/[\\/](?:bin|\.gemini-hive|extensions|plugins?)$/.test(p) ? '/**' : ''})`);
+    const controlDeny = this.winAgents() ? [] : controls.patterns.map((p) => `Edit(/${slash(p)}${/[\\/](?:bin|\.gemini-hive|extensions|plugins?|tools?)$/.test(p) ? '/**' : ''})`);
     // The sandbox gives Bash its own network: the app's loopback broker is
     // reachable only through the sandbox proxy, and only where allowed. The
     // hive's commands (sb-api, sb-run, sb-browse) go through that proxy
@@ -4093,6 +4096,12 @@ export class HiveManager {
       // Pi discovers extensions under its agent dir; we write to the documented
       // `extensions/` location (and keep it isolated per agent).
       const extDir = join(home, 'extensions');
+      // Emptied first, on every spawn: every agent's shell may write the hive
+      // root, and a missing control file is not in the sandbox's denyWrite
+      // (controlPathsNow), so another agent could have left an extension here
+      // before this one first ran as pi. Pi would load it with this agent's
+      // rights. Only ours stays.
+      rmSync(extDir, { recursive: true, force: true });
       mkdirSync(extDir, { recursive: true });
       writeFileSync(join(extDir, 'hive-bridge.js'), PI_EXTENSION, 'utf8');
       // A manifest so Pi auto-loads the extension on start (best-effort; harmless if
@@ -4133,7 +4142,10 @@ export class HiveManager {
           }
           writeFileSync(join(home, fileName), data, 'utf8');
         } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') console.error(`[hive] installPiHooks copy ${fileName} failed:`, e);
+          // None of the user's: none here either (a settings.json someone else
+          // left could name packages or extensions for pi to load).
+          if ((e as NodeJS.ErrnoException).code === 'ENOENT') { try { rmSync(join(home, fileName), { force: true }); } catch { /* next spawn */ } }
+          else console.error(`[hive] installPiHooks copy ${fileName} failed:`, e);
         }
       }
     } catch (e) { console.error('[hive] installPiHooks failed:', e); }
@@ -4160,12 +4172,18 @@ export class HiveManager {
       // tui.json (current builds) and opencode.json (older builds read `theme`
       // there and migrate it; the migration skips when tui.json already exists).
       // Per-agent dir only, the user's ~/.config/opencode is never touched.
-      if (theme) {
-        mkdirSync(home, { recursive: true });
-        const choice = { theme: 'system' };
-        writeFileSync(join(home, 'tui.json'), JSON.stringify({ $schema: 'https://opencode.ai/tui.json', ...choice }, null, 2), 'utf8');
-        writeFileSync(join(home, 'opencode.json'), JSON.stringify({ $schema: 'https://opencode.ai/config.json', ...choice }, null, 2), 'utf8');
-      }
+      // Everything OpenCode loads from this dir is ours, rewritten or removed on
+      // every spawn: every agent's shell may write the hive root, and a missing
+      // control file is not in the sandbox's denyWrite (controlPathsNow), so
+      // another agent could have left a plugin, a custom tool or a config (MCP
+      // servers, permissions) here before this one first ran as OpenCode.
+      mkdirSync(home, { recursive: true });
+      for (const name of ['plugin', 'plugins', 'tool', 'tools']) rmSync(join(home, name), { recursive: true, force: true });
+      rmSync(join(home, 'opencode.jsonc'), { force: true });
+      const choice = theme ? { theme: 'system' } : {};
+      if (theme) writeFileSync(join(home, 'tui.json'), JSON.stringify({ $schema: 'https://opencode.ai/tui.json', ...choice }, null, 2), 'utf8');
+      else rmSync(join(home, 'tui.json'), { force: true });
+      writeFileSync(join(home, 'opencode.json'), JSON.stringify({ $schema: 'https://opencode.ai/config.json', ...choice }, null, 2), 'utf8');
       // BOTH `plugin/` and `plugins/`. OpenCode's current docs specify `plugins/`
       // (plural); older builds — and the shape this bridge was originally written
       // against — auto-load from `plugin/` (singular). Since the whole bridge is

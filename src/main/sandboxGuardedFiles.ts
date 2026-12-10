@@ -8,7 +8,7 @@
  * agents (or one agent's parallel Bash calls) write, one call's cleanup
  * deletes the placeholder another call is about to mount, and that call fails
  * before it runs: "bwrap: Can't find source path …/palace/.claude/launch.json",
- * "… Can't get type of source …/worktrees/<id>/.mcp.json". Retrying worked.
+ * "… Can't get type of source …/hive/.mcp.json". Retrying worked.
  *
  * With the file really there the sandbox mounts it read-only and never
  * creates or removes it. The files written here are valid and inert: an
@@ -31,13 +31,10 @@ export interface GuardedFile {
 export const MCP_JSON: GuardedFile = { path: '.mcp.json', content: '{ "mcpServers": {} }\n' };
 export const LAUNCH_JSON: GuardedFile = { path: '.claude/launch.json', content: '{ "version": "0.0.1", "configurations": [] }\n' };
 
-/** For the office's own shared folders (the hive root, the palace). */
+/** For the office's own shared folders (the hive root, the palace). Never
+ *  written into a project checkout or an agent's worktree (hive.ts
+ *  guardSharedDirs says why). */
 export const OFFICE_GUARDED_FILES: readonly GuardedFile[] = [MCP_JSON, LAUNCH_JSON];
-
-/** For an agent's worktree: a checkout of the human's project, so only what
- *  was seen failing there (a launch.json would be read as the project's own
- *  preview configuration). */
-export const WORKTREE_GUARDED_FILES: readonly GuardedFile[] = [MCP_JSON];
 
 /**
  * Write each file into `dir` where it is missing or empty (an empty one is a
