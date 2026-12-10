@@ -2,12 +2,26 @@ import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { lstat, readdir, rmdir, unlink } from 'node:fs/promises';
 import { openForRead, safeResolve } from './fs';
-import { gitInvocation, parseWslPath, toWslUnc } from './wsl';
+import { gitInvocation, gitIsLight, parseWslPath, toLinuxPath, toWslUnc } from './wsl';
+import { WslGitBatcher } from './wslGitBatch';
+
+const wslGit = new WslGitBatcher();
 
 /** Run git in `cwd` with `args`. Returns stdout text or an error. */
 function runGit(cwd: string, args: string[], timeoutMs = 8000): Promise<{
   ok: true; stdout: string;
 } | { ok: false; error: string }> {
+  const w = process.platform === 'win32' ? parseWslPath(cwd) : null;
+  if (w && gitIsLight(args)) {
+    // Read-only calls into a WSL repo share one wsl.exe (wslGitBatch.ts).
+    const linuxArgs = args.map((a) => (/^[A-Za-z]:[\\/]/.test(a) || parseWslPath(a) ? toLinuxPath(a, w.distro) ?? a : a));
+    return wslGit.run(w.distro, w.linuxPath, linuxArgs, timeoutMs).then(
+      (r) => (r.code === 0
+        ? { ok: true as const, stdout: r.stdout.toString('utf8') }
+        : { ok: false as const, error: r.stderr.toString('utf8').trim() || `git exited ${r.code}` }),
+      (e: Error) => ({ ok: false as const, error: e.message })
+    );
+  }
   return new Promise((resolve) => {
     // Inside the distro for a WSL floor (wsl.ts gitInvocation).
     const inv = gitInvocation(cwd, args);
