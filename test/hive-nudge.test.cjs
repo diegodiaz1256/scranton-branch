@@ -67,4 +67,47 @@ test('a nudge with no ids is still a well-formed nudge', () => {
   const text = inboxNudgeText([]);
   assert.equal(isInboxNudge(text), true);
   assert.doesNotMatch(text, /at least:/);
+  assert.doesNotMatch(text, /oldest first: /);
+});
+
+// — order and precedence (field bug: a cancel acted on after the work was done) —
+
+const { INBOX_RULES } = loadTs('src/shared/hiveNudge.ts');
+
+test('the nudge lists the mail oldest first with sender, act, subject and time', () => {
+  const text = inboxNudgeText([
+    { id: '2026-12-10T10-00-02-000Z-0000-aaaaaa', from: 'god-1', act: 'request', subject: 'cancel X', created_at: '2026-12-10T10:00:02.000Z' },
+    { id: '2026-12-10T10-00-01-000Z-0000-bbbbbb', from: 'god-1', act: 'request', subject: 'do X', created_at: '2026-12-10T10:00:01.000Z' }
+  ]);
+  assert.equal(isInboxNudge(text), true);
+  const doAt = text.indexOf('"do X"');
+  const cancelAt = text.indexOf('"cancel X"');
+  assert.ok(doAt > 0 && cancelAt > doAt, 'the earlier message is listed first');
+  assert.match(text, /oldest first: 1\) 2026-12-10T10-00-01-000Z-0000-bbbbbb · from god-1 · request · "do X" · 2026-12-10T10:00:01\.000Z; 2\) /);
+});
+
+test('the nudge carries the precedence rules and stays on one line', () => {
+  const text = inboxNudgeText([{ id: 'a', subject: 'multi\nline "quoted"' }]);
+  assert.ok(text.includes(INBOX_RULES));
+  assert.match(INBOX_RULES, /oldest first/);
+  assert.match(INBOX_RULES, /later message from the same sender or thread that contradicts an earlier one wins/);
+  assert.match(INBOX_RULES, /NEVER undoes work that is already finished or approved/);
+  assert.match(INBOX_RULES, /`ls`/);
+  assert.doesNotMatch(text, /\n/);
+  assert.match(text, /"multi line 'quoted'"/);
+});
+
+test('a long inbox is capped and the rest pointed at', () => {
+  const ids = Array.from({ length: 15 }, (_, i) => `m-${String(i).padStart(2, '0')}`);
+  const text = inboxNudgeText(ids);
+  assert.match(text, /12\) m-11/);
+  assert.doesNotMatch(text, /m-12/);
+  assert.match(text, /\+3 more in the folder/);
+});
+
+test('the agent-facing protocol carries the same rules', () => {
+  const { PROTOCOL_DOCS } = loadTs('src/main/protocolDocs.ts');
+  const messages = PROTOCOL_DOCS.find((d) => d.file === 'messages.md');
+  assert.ok(messages.body.includes(INBOX_RULES));
+  assert.match(messages.body, /"supersedes"/);
 });

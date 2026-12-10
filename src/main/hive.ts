@@ -2921,7 +2921,7 @@ export class HiveManager {
       browserLine,
       '',
       'HIVE PROTOCOL — follow it every task:',
-      `1. At the START of a task, read ${inDir('memory.md')} and EVERY file in ${inDir('inbox')} (messages other agents sent you). After handling an inbox message, move its file into ${inDir('inbox', '.done')}.${meta.isGod ? '' : ` ${inDir('handoff.md')}, when it exists, is your own note from a previous session: read it at the start of a session (the inbox and the task board win where they disagree).`}`,
+      `1. At the START of a task, read ${inDir('memory.md')} and EVERY file in ${inDir('inbox')} (messages other agents sent you), oldest first: list it with \`ls\`, since Glob/Grep skip it. A later message that contradicts an earlier one wins, and a cancel never undoes finished or approved work without asking the sender. After handling an inbox message, move its file into ${inDir('inbox', '.done')}.${meta.isGod ? '' : ` ${inDir('handoff.md')}, when it exists, is your own note from a previous session: read it at the start of a session (the inbox and the task board win where they disagree).`}`,
       `2. Record durable knowledge in ${inDir('memory.md')}, one dated bullet each, ${memoryInstruction(this.projectTypeOf(meta.cwd))}. Correct or remove a bullet when it stops being true: people read this per project, and stale facts mislead the next agent.`,
       `3. To ask another agent for something or share information, write ONE message JSON into ${inDir('outbox')} (schema: ${inRoot(PROTOCOL_DIR, 'messages.md')}). NEVER write into another agent's folder — the orchestrator delivers your outbox.`,
       meta.isGod

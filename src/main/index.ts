@@ -141,7 +141,7 @@ import { buildWorkerLaunch, workerRequestProblem } from './workerLaunch';
 import { tokenizeCommand } from '../shared/commandLine';
 import { ControlRegistry } from './control';
 import { WorkerWakeWatchdog, WORKER_WAKE_REPORT_MS, activityEvidenceAt, type WorkerWakeFacts } from './workerWake';
-import { inboxNudgeText } from '../shared/hiveNudge';
+import { inboxNudgeText, type NudgeMail } from '../shared/hiveNudge';
 import { pastePayload, preEnterDelayMs } from '../shared/ptySubmit';
 import { resolveGodName } from '../shared/godIdentity';
 import { collectHireManifests, fetchHireManifest, readHireManifestFiles, restoreOfferedHire } from './hire';
@@ -9323,7 +9323,7 @@ let hookHealthTimer: ReturnType<typeof setInterval> | null = null;
  *  bytes and timing as the renderer's submitToPty, shared/ptySubmit.ts: an Enter
  *  that reaches the CLI in the same read as raw text lands inside the input box
  *  and never submits). Best-effort + never throws. */
-function nudgeWorker(ptyId: string, provider: AgentProvider, ids: string[] = []): void {
+function nudgeWorker(ptyId: string, provider: AgentProvider, ids: ReadonlyArray<string | NudgeMail> = []): void {
   // Same text the renderer queues (#187's inboxNudgeText), so the two wake paths
   // produce byte-identical nudges: the queue's one-pending rule recognises either
   // via isInboxNudge, and a watchdog nudge names its ids so the agent can still
@@ -9399,7 +9399,7 @@ function runWorkerWakeBeat(): void {
     // Re-read at delivery time, not from the facts snapshot: the agent may have
     // drained the mail during the beat, and a nudge naming ids it already filed
     // is the exact staleness #187 exists to stop.
-    const ids = hive.inbox(agentId).map((m) => m.id).filter(Boolean);
+    const ids = hive.inbox(agentId).filter((m) => !!m.id);
     if (!ids.length) { console.log(`[worker-wake] ${agentId} drained before delivery, skipping`); continue; }
     // The card may have moved with this very mail: the board is read again now,
     // and a switch about to clear the session takes this nudge's place.

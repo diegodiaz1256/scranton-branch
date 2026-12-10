@@ -8,6 +8,8 @@
  * file answers which question and who it is for, so an agent opens only that.
  */
 
+import { INBOX_RULES } from '../shared/hiveNudge';
+
 export const GENERATED_DOC_NOTICE =
   '<!-- Generated and managed by Scranton Branch. Local edits may be replaced during hive bootstrap. -->';
 
@@ -65,6 +67,8 @@ The harness fills in \`id\`, \`from\`, \`hops\`, and timestamps. An \`id\` or \`
 - Replying with \`in_reply_to\` files the message you answer under your \`inbox/.done/\`.
 - \`supersedes\` corrects or cancels a message you sent earlier: if the recipient has not handled it
   yet, the harness files it under their \`inbox/.done/\` (marked \`superseded_by\`) so it is never acted on.
+
+**Reading your inbox.** ${INBOX_RULES}
 
 - Only \`request\`, \`query\` and \`propose\` expect a reply. \`inform\` and \`done\` are terminal — don't
   reply to them, or two agents loop forever.
