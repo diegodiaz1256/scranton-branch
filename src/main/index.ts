@@ -5455,6 +5455,10 @@ function wslBridgeFor(distro: string): WslBridge {
   // Relaunched on its own after dying only while agents in this distro run.
   const d = distro.toLowerCase();
   b.keepAlive = () => ptyManager.list().some((s) => agentWslPlace(s.cwd, hive.wslRoot()?.distro)?.distro.toLowerCase() === d);
+  b.onHooksDown = (misses) => {
+    console.warn(`[wsl-bridge ${distro}] ${misses} hook calls in a row got no answer from the office`);
+    breakerToast('The office is not answering WSL hooks', `Agents in ${distro} could not reach the app (${misses} calls in a row). Their shell calls without an OS sandbox are refused until it answers again.`);
+  };
   wslBridges.set(distro, b);
   return b;
 }

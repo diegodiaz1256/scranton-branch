@@ -78,6 +78,31 @@ test('a bridge that dies is left down when nothing needs it, or after stop()', a
   assert.equal(spawned.length, first + 1, 'stop() is final');
 });
 
+test('hook calls the office leaves unanswered are counted; past the limit the human is told once', async (t) => {
+  const mute = net.createServer((s) => { s.on('error', () => {}); s.on('data', () => s.end()); });
+  await new Promise((r) => mute.listen(0, '127.0.0.1', r));
+  t.after(() => mute.close());
+  const ok = await service(t, '{}');
+  const bridge = new WslBridge('Local', []);
+  bridge.hookAlertAfter = 3;
+  const alerts = [];
+  bridge.onHooksDown = (n) => alerts.push(n);
+  t.after(() => bridge.stop());
+  const port = await bridge.ensure({ name: 'hooks', port: 0, target: { port: mute.address().port } });
+  for (let i = 0; i < 2; i++) assert.equal(await say(port), '');
+  assert.deepEqual(alerts, []);
+  for (let i = 0; i < 3; i++) await say(port);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(alerts, [3], 'once per outage');
+  // The office answers again: the count starts over.
+  await bridge.ensure({ name: 'hooks', port: 0, target: { port: ok } });
+  assert.equal(await say(port), '{}');
+  await bridge.ensure({ name: 'hooks', port: 0, target: { port: mute.address().port } });
+  for (let i = 0; i < 3; i++) await say(port);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(alerts, [3, 3]);
+});
+
 test('the Linux half falls back to any port when the one it had is taken', async (t) => {
   const taken = net.createServer().listen(0, '127.0.0.1');
   await new Promise((r) => taken.once('listening', r));

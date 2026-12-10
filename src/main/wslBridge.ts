@@ -95,6 +95,8 @@ export const OPEN_RETRY_MS = [200, 300, 400, 500];
  * (OPEN_RETRY_MS) before the connection is given up; what the agent sends
  * meanwhile is held and written once connected. Only a failure before
  * connecting is retried: once data has flowed, a retry could replay it.
+ * failed: no connection after the retries, or one that took a request and
+ * closed without a byte back. answered: the first byte back.
  */
 export class TargetConn {
   private sock: Socket | null = null;
@@ -103,11 +105,13 @@ export class TargetConn {
   private ending = false;
   private closed = false;
   private tries = 0;
+  private sent = false;
+  private received = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly dial: () => Socket,
-    private readonly on: { data: (d: Buffer) => void; close: () => void; failed?: () => void; connected?: () => void },
+    private readonly on: { data: (d: Buffer) => void; close: () => void; failed?: () => void; answered?: () => void },
     private readonly retryMs: readonly number[] = OPEN_RETRY_MS
   ) { this.go(); }
 
@@ -120,12 +124,16 @@ export class TargetConn {
     s.on('connect', () => {
       if (this.sock !== s) return;
       this.connected = true;
-      this.on.connected?.();
+      if (this.held.length) this.sent = true;
       for (const b of this.held) s.write(b);
       this.held = [];
       if (this.ending) s.end();
     });
-    s.on('data', (d: Buffer) => { if (this.sock === s) this.on.data(d); });
+    s.on('data', (d: Buffer) => {
+      if (this.sock !== s) return;
+      if (!this.received) { this.received = true; this.on.answered?.(); }
+      this.on.data(d);
+    });
     s.on('error', () => {
       if (this.sock !== s) return;
       if (this.connected) { s.destroy(); return; }
@@ -133,7 +141,11 @@ export class TargetConn {
       s.destroy();
       this.dialFailed();
     });
-    s.on('close', () => { if (this.sock === s) this.finish(); });
+    s.on('close', () => {
+      if (this.sock !== s) return;
+      if (this.sent && !this.received && !this.closed) this.on.failed?.();
+      this.finish();
+    });
   }
 
   private dialFailed(): void {
@@ -152,7 +164,7 @@ export class TargetConn {
 
   write(b: Buffer): void {
     if (this.closed) return;
-    if (this.connected && this.sock) this.sock.write(b);
+    if (this.connected && this.sock) { this.sent = true; this.sock.write(b); }
     else this.held.push(b);
   }
 
@@ -204,6 +216,12 @@ export class WslBridge {
    *  False: a bridge that died is left down (a `wsl --shutdown` must not
    *  start the distro again for nobody). */
   keepAlive: () => boolean = () => true;
+  /** Told once per outage when hookAlertAfter hook calls in a row got no
+   *  answer from the office (the agents' hooks then refuse unchecked calls). */
+  onHooksDown?: (misses: number) => void;
+  hookAlertAfter = 12;
+  private hookMisses = 0;
+  private hookAlerted = false;
 
   constructor(
     readonly distro: string,
@@ -390,10 +408,29 @@ export class WslBridge {
       () => ('path' in target ? connect(target.path) : connect(target.port, '127.0.0.1')),
       {
         data: (d) => this.send({ t: 'd', c, b: d.toString('base64') }),
-        close: () => { if (this.socks.delete(c)) this.send({ t: 'x', c }); }
+        close: () => { if (this.socks.delete(c)) this.send({ t: 'x', c }); },
+        ...(name === 'hooks' ? { failed: () => this.hookMissed(), answered: () => this.hookAnswered() } : {})
       }
     );
     this.socks.set(c, s);
+  }
+
+  /** A hook call from WSL the office did not answer (no connection after the
+   *  retries, or closed with nothing said). Past hookAlertAfter in a row the
+   *  agents there are refusing unsandboxed shell calls: tell the human, once
+   *  per outage. */
+  private hookMissed(): void {
+    this.hookMisses++;
+    if (this.hookMisses < this.hookAlertAfter || this.hookAlerted) return;
+    this.hookAlerted = true;
+    this.log(`[wsl-bridge ${this.distro}] the office is not answering WSL hooks (${this.hookMisses} calls in a row)`);
+    try { this.onHooksDown?.(this.hookMisses); } catch { /* best-effort */ }
+  }
+
+  private hookAnswered(): void {
+    if (this.hookAlerted) this.log(`[wsl-bridge ${this.distro}] the office answers WSL hooks again`);
+    this.hookMisses = 0;
+    this.hookAlerted = false;
   }
 
   stop(): void {
