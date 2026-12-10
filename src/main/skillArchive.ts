@@ -23,8 +23,9 @@
  *
  * Electron-free, for tests.
  */
-import { copyFileSync, createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readSync, openSync, closeSync, renameSync, rmSync } from 'node:fs';
+import { constants, copyFileSync, createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readSync, openSync, closeSync, renameSync, rmSync } from 'node:fs';
 import { open as openFile, mkdir } from 'node:fs/promises';
+import { ownFolder, removeNoFollow } from './noFollowFs';
 import { createGunzip } from 'node:zlib';
 import { Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -445,12 +446,16 @@ export function copySkillTreeSync(from: string, to: string): string[] {
   const walk = (src: string, dest: string, rel: string): void => {
     const entries = readdirSync(src, { withFileTypes: true });
     if (!entries.length) return;
-    mkdirSync(dest, { recursive: true });
+    // The destination is often an agent's own folder, which the agent can
+    // write: a link it left where a folder or file of the skill goes is
+    // removed (the link, never what it points at), not written through.
+    ownFolder(dest);
     for (const ent of entries) {
       const childRel = rel ? `${rel}/${ent.name}` : ent.name;
       if (ent.isDirectory()) walk(join(src, ent.name), join(dest, ent.name), childRel);
       else if (ent.isFile()) {
-        copyFileSync(join(src, ent.name), join(dest, ent.name));
+        removeNoFollow(join(dest, ent.name));
+        copyFileSync(join(src, ent.name), join(dest, ent.name), constants.COPYFILE_EXCL);
         if (process.platform === 'win32' && hasShebang(join(src, ent.name))) executables.push(childRel);
       }
     }

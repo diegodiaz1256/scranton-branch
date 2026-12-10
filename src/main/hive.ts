@@ -66,6 +66,8 @@ import { customProviderHosts, MD_NETGATE, piModelHosts } from './netgate';
 import { resolvePiModelHosts } from '../shared/piModelHosts';
 import { MD_SKILLS } from './skillsCli';
 import { copySkillTreeSync, restoreExecBits } from './skillArchive';
+import { isOwnDir, isPlainFile, ownDirUnder, readOwnFile, readOwnFileAsync, removeNoFollow, renameInto, writeOwnFile } from './noFollowFs';
+import { contextDenyPatterns, sweepContextFiles } from './contextSweep';
 import { readOfficeSkills, skillReaches, type OfficeSkills, type SkillPolicy } from '../shared/skillRequests';
 import { MD_BROWSE } from './browseCli';
 import { BROKER_CLIENT_JS } from './brokerClient';
@@ -406,13 +408,13 @@ export function enclosingGitRepo(dir: string): string | null {
 
 function ensureMineIgnore(agentDir: string): void {
   const path = join(agentDir, '.gitignore');
-  let existing = '';
-  try { if (existsSync(path)) existing = readFileSync(path, 'utf8'); } catch { return; }
+  // An agent's own folder: never read or write through a link it put there.
+  const existing = readOwnFile(path) ?? '';
   const have = new Set(existing.split('\n').map((l) => l.trim()));
   const missing = MINE_IGNORE_LINES.filter((l) => !have.has(l));
   if (missing.length === 0) return;
   const prefix = existing && !existing.endsWith('\n') ? existing + '\n' : existing;
-  try { writeFileSync(path, prefix + missing.join('\n') + '\n', 'utf8'); } catch { /* best-effort */ }
+  try { writeOwnFile(path, prefix + missing.join('\n') + '\n'); } catch { /* best-effort */ }
 }
 
 /**
@@ -1307,8 +1309,14 @@ export class HiveManager {
     this.ensureHiveOnce(root);
 
     const dir = this.agentDir(meta.id);
-    mkdirSync(join(dir, 'inbox', '.done'), { recursive: true });
-    mkdirSync(join(dir, 'outbox', '.sent'), { recursive: true });
+    // Everything main writes in the agent's folder goes through noFollowFs:
+    // the agent can write there, and a link it left (identity.md -> another
+    // agent's memory.md, outbox/.sent -> ~/.gemini) must be replaced, never
+    // followed. The god also gets research/ and lists/ swept of files its CLI
+    // would load as instructions (contextSweep.ts).
+    ownDirUnder(dir, 'inbox', '.done');
+    ownDirUnder(dir, 'outbox', '.sent');
+    if (meta.isGod) await this.sweepContext();
 
     // Resolve role BEFORE writing identity.md. A restart passes the floor
     // roster's `description`, which can be a status caption ("on standby").
@@ -1320,24 +1328,26 @@ export class HiveManager {
     meta = { ...meta, role };
 
     const identity = join(dir, 'identity.md');
-    writeFileSync(identity, this.forAgent(this.identityText(meta)), 'utf8'); // refresh on each spawn
+    writeOwnFile(identity, this.forAgent(this.identityText(meta))); // refresh on each spawn
 
     // W3 — bundled read-only skills: refresh the agent's .claude/skills/ from the
     // app-resources skills/ dir on every spawn (same policy as identity.md), so an
     // agent always rides with the shipped safe skill set. Tolerant: a missing or
     // partial source dir is a no-op (Kevin populates the resource dir in lp-manifest).
-    if (opts.skillsDir) this.copyBundledSkills(opts.skillsDir, join(dir, '.claude', 'skills'));
+    if (opts.skillsDir) {
+      try { this.copyBundledSkills(opts.skillsDir, ownDirUnder(dir, '.claude', 'skills')); } catch (e) { console.error('[hive] skills folder:', e); }
+    }
     // Skills the orchestrator gave this agent (office.json).
     this.syncOfficeSkills(meta.id);
 
     const memory = join(dir, 'memory.md');
-    if (!existsSync(memory)) {
+    if (!this.ownFileThere(memory)) {
       // Sections the Memory screen shows per project (shared/memorySections.ts).
-      writeFileSync(memory, memoryTemplate(meta.name, meta.id, this.projectTypeOf(meta.cwd)), 'utf8');
+      writeOwnFile(memory, memoryTemplate(meta.name, meta.id, this.projectTypeOf(meta.cwd)));
     }
     ensureMineIgnore(dir); // keep settings.json / cursor / messages out of mempalace's index
     const cursor = join(dir, 'cursor.json');
-    if (!existsSync(cursor)) this.writeJson(cursor, { lastProcessed: null });
+    if (!this.ownFileThere(cursor)) writeOwnFile(cursor, JSON.stringify({ lastProcessed: null }, null, 2));
 
     // upsert registry — spread the PRIOR entry first so a respawn preserves
     // fields the spawn `meta` doesn't carry, above all `sessionId`. Without this,
@@ -1492,7 +1502,7 @@ export class HiveManager {
       const prompt = this.injectedPrompt(meta, dir, root, opts.semanticMemory ?? false, opts.knowledgeGraph ?? false, opts.kgCliPath, opts.integrations, opts.runners, opts.connections, opts.envNames, cleanToolBlocks(opts.toolBlocks).includes('web'), opts.critical, opts.vaults, opts.lockdown?.outgoing);
       // A first prompt does not survive a clear (main/workSwitch.ts): kept here
       // so the next session can be pointed back at it.
-      try { writeFileSync(join(dir, 'session-prompt.md'), prompt, 'utf8'); } catch { /* best-effort */ }
+      try { writeOwnFile(join(dir, 'session-prompt.md'), prompt); } catch { /* best-effort */ }
       // agy, codex, and grok expose a Claude-style lifecycle-hook surface, so each
       // gets the SAME live status + Stop→inbox-drain Claude does — selected by the
       // preset's `hookBridge`. agy needs a translating shim (its hook stdin/stdout
@@ -1679,7 +1689,7 @@ export class HiveManager {
     // A custodian never loads servers of its own or the user's, whatever the setting.
     const onlyManaged = opts.mcpOnlyManaged !== false || isCustodian(this.criticalMap(), meta.id);
     if (Object.keys(mcp.servers).length) {
-      this.writeJson(mcpPath, this.forAgentJson({ mcpServers: mcp.servers }));
+      writeOwnFile(mcpPath, JSON.stringify(this.forAgentJson({ mcpServers: mcp.servers }), null, 2));
       args.push('--mcp-config', mcpPath);
       if (onlyManaged) args.push('--strict-mcp-config');
       // Only the gateway capability token rides in env (the file says `${...}`);
@@ -1732,7 +1742,7 @@ export class HiveManager {
       const out = dockerOpen
         ? withDockerSockets(settings, [...new Set([...(await this.dockerSocketList()), ...(await this.dockerSockets())])], { linux: !!this.wslRoot() || process.platform === 'linux' })
         : settings;
-      this.writeJson(settingsPath, this.forAgentJson(out));
+      writeOwnFile(settingsPath, JSON.stringify(this.forAgentJson(out), null, 2));
       args.push('--settings', settingsPath);
     }
     return { args, env, ...(unsandboxed ? { osSandbox: 'off' as const } : {}) };
@@ -1753,7 +1763,7 @@ export class HiveManager {
       agent.role = next;
       agent.lastSeen = Date.now();
       this.writeJson(join(root, 'registry.json'), reg);
-      writeFileSync(join(this.agentDir(id), 'identity.md'), this.forAgent(this.identityText(agent)), 'utf8');
+      writeOwnFile(join(this.agentDir(id), 'identity.md'), this.forAgent(this.identityText(agent)));
       this.appendLog({ kind: 'role', agentId: id, role: next });
       this.commit(`hive: role ${id}`);
       return { ok: true };
@@ -1856,23 +1866,26 @@ export class HiveManager {
     const out: SettledInbox = { moved: 0, kept: 0, unanswered: [] };
     const root = this.root();
     if (!root) return out;
-    const inbox = join(root, 'agents', id, 'inbox');
-    if (!existsSync(inbox)) return out;
+    const agentDir = join(root, 'agents', id);
+    const inbox = join(agentDir, 'inbox');
+    // The agent can write its inbox: a link in place of it, of .done or of a
+    // message is never followed (noFollowFs.ts).
+    if (!isOwnDir(inbox, agentDir)) return out;
     let files: string[];
     try { files = readdirSync(inbox).filter((f) => f.endsWith('.json')); } catch { return out; }
     if (files.length === 0) return out;
-    const done = join(inbox, '.done');
-    try { mkdirSync(done, { recursive: true }); } catch { return out; }
+    let done: string;
+    try { done = ownDirUnder(agentDir, 'inbox', '.done'); } catch { return out; }
     for (const f of files) {
       const fp = join(inbox, f);
       let msg: Partial<HiveMessage> = {};
-      try { msg = JSON.parse(readFileSync(fp, 'utf8')) as Partial<HiveMessage>; } catch { /* half-written: file it by mtime */ }
+      try { msg = JSON.parse(readOwnFile(fp) ?? '') as Partial<HiveMessage>; } catch { /* half-written: file it by mtime */ }
       let at = Date.parse(msg.created_at ?? '');
-      if (!Number.isFinite(at)) { try { at = statSync(fp).mtimeMs; } catch { at = 0; } }
+      if (!Number.isFinite(at)) { try { at = lstatSync(fp).mtimeMs; } catch { at = 0; } }
       if (at > before) { out.kept++; continue; }
       // A rename that fails (EPERM on a file another process holds) leaves the
       // message where it was — still pending, exactly the pre-settle state.
-      try { renameSync(fp, join(done, f)); out.moved++; } catch { continue; }
+      try { if (!renameInto(fp, done, f, agentDir)) break; out.moved++; } catch { continue; }
       if (msg.act === 'request' || msg.act === 'query') {
         out.unanswered.push({
           id: msg.id ?? f, act: msg.act, from: msg.from ?? 'unknown', subject: msg.subject ?? '',
@@ -2118,7 +2131,8 @@ export class HiveManager {
   syncOfficeSkills(agentId: string): void {
     const store = this.officeSkillStore();
     if (!store) return;
-    const dest = join(this.agentDir(agentId), '.claude', 'skills');
+    let dest: string;
+    try { dest = ownDirUnder(this.agentDir(agentId), '.claude', 'skills'); } catch { return; }
     const MARK = '.office-skill';
     const want = new Map(Object.values(this.officeSkills().skills).filter((s) => skillReaches(s, agentId)).map((s) => [s.dir, s]));
     try {
@@ -2132,7 +2146,7 @@ export class HiveManager {
         const to = join(dest, dir);
         if (!existsSync(from) || existsSync(join(to, MARK))) continue;
         this.copyBundledSkills(from, to);
-        writeFileSync(join(to, MARK), 'Given by the orchestrator (office skills). Removed when it is taken away.\n', 'utf8');
+        writeOwnFile(join(to, MARK), 'Given by the orchestrator (office skills). Removed when it is taken away.\n');
       }
     } catch (e) { console.error('[hive] syncOfficeSkills failed:', e); }
   }
@@ -2194,6 +2208,13 @@ export class HiveManager {
     // symlink to them). Verified on claude 2.1.310 in bypass mode.
     const slash = (p: string) => this.forAgent(p).replace(/\\/g, '/');
     const controlDeny = this.winAgents() ? [] : controls.patterns.map((p) => `Edit(/${slash(p)}${/[\\/](?:bin|\.gemini-hive|extensions|plugins?)$/.test(p) ? '/**' : ''})`);
+    // Files a CLI would load as the god's instructions, refused in research/
+    // and lists/ (the god reads both; main also sweeps them, contextSweep.ts).
+    // POSIX only, like the rules above.
+    const hiveRoot = this.root();
+    const contextDeny = this.winAgents() || !hiveRoot ? [] : ['research', 'lists'].flatMap((d) =>
+      contextDenyPatterns().map((pat) => `Edit(/${slash(join(hiveRoot, d))}/${pat})`));
+    controlDeny.push(...contextDeny);
     // The sandbox gives Bash its own network: the app's loopback broker is
     // reachable only through the sandbox proxy, and only where allowed. The
     // hive's commands (sb-api, sb-run, sb-browse) go through that proxy
@@ -2965,7 +2986,11 @@ export class HiveManager {
     const target = resolve(this.agentDir(toId));
     if (dirname(target) !== agents) return false;
     const inbox = join(target, 'inbox');
-    if (!existsSync(inbox)) return false; // unknown recipient — the caller reports it
+    // Unknown recipient — the caller reports it. The recipient can write its
+    // own folder: a link where its inbox goes is replaced, never written
+    // through (it would put the sender's text wherever the link points).
+    try { if (lstatSync(target).isSymbolicLink()) return false; lstatSync(inbox); } catch { return false; }
+    try { ownDirUnder(target, 'inbox'); } catch { return false; }
     this.atomicWriteJson(join(inbox, `${msg.id}.json`), msg);
     return true;
   }
@@ -3242,13 +3267,37 @@ export class HiveManager {
     if (!existsSync(agentsDir)) return 0;
     let routed = 0;
     for (const id of readdirSync(agentsDir)) {
-      const outbox = join(agentsDir, id, 'outbox');
-      if (!existsSync(outbox)) continue;
+      // The outbox is the sender's own folder, and main (unsandboxed) reads
+      // and moves what is in it: a link the agent put in place of outbox/ or
+      // outbox/.sent would make main move the user's files into the agent's
+      // reach, or the agent's file anywhere the user can write (a CLI config
+      // with hooks). Both folders must be real ones inside the agent's folder;
+      // a link there is removed (never what it points at), and only plain
+      // files are read and moved (mailFolders).
+      const box = this.mailFolders(agentsDir, id);
+      if (!box) continue;
+      const { agentDir, outbox, sent } = box;
+      /** Archive (or quarantine) a handled file into .sent, only while .sent
+       *  is still the agent's own; otherwise the file just goes. */
+      const archive = (full: string, name: string): void => {
+        try { if (renameInto(full, sent, name, agentDir)) return; } catch { /* below */ }
+        try { removeNoFollow(full); } catch { /* next pass */ }
+      };
       for (const f of readdirSync(outbox)) {
         if (!f.endsWith('.json')) continue;
         const full = join(outbox, f);
         try {
-          const raw = readFileSync(full, 'utf8');
+          const raw = readOwnFile(full);
+          if (raw === null) {
+            // A link, a hard link, a folder: not mail. Never read; its name
+            // goes (the link itself, not what it points at).
+            this.appendLog({ kind: 'drop', reason: 'not-a-plain-file', from: id, file: f });
+            let isDir = false;
+            try { const st = lstatSync(full); isDir = st.isDirectory() && !st.isSymbolicLink(); } catch { /* gone */ }
+            if (isDir) archive(full, `bad-${shortRand()}-${f}`);
+            else try { removeNoFollow(full); } catch { /* next pass */ }
+            continue;
+          }
           let partial: Partial<HiveMessage>;
           try {
             partial = JSON.parse(raw) as Partial<HiveMessage>;
@@ -3256,14 +3305,14 @@ export class HiveManager {
             const repaired = repairLiteralLineBreaksInJsonStrings(raw);
             if (!repaired.changed) {
               this.appendLog({ kind: 'drop', reason: 'malformed-json', from: id, file: f });
-              try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
+              archive(full, `bad-${f}`);
               continue;
             }
             try {
               partial = JSON.parse(repaired.text) as Partial<HiveMessage>;
             } catch {
               this.appendLog({ kind: 'drop', reason: 'malformed-json', from: id, file: f });
-              try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
+              archive(full, `bad-${f}`);
               continue;
             }
             this.appendLog({
@@ -3300,7 +3349,7 @@ export class HiveManager {
           }
           if (out.note) {
             msg = out.msg;
-            writeFileSync(join(outbox, '.sent', f), JSON.stringify(msg, null, 2), 'utf8');
+            if (isOwnDir(sent, agentDir)) writeOwnFile(join(sent, f), JSON.stringify(msg, null, 2));
             rmSync(full, { force: true });
             this.appendLog({ kind: 'outbox-redacted', from: id, id: msg.id, note: out.note });
             this.routeMessage(msg);
@@ -3308,16 +3357,52 @@ export class HiveManager {
             continue;
           }
           this.routeMessage(msg);
-          renameSync(full, join(outbox, '.sent', f)); // archive, don't reprocess
+          archive(full, f); // archive, don't reprocess
           routed++;
         } catch {
           // malformed file — quarantine so we don't spin on it
-          try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
+          archive(full, `bad-${f}`);
         }
       }
     }
     if (routed > 0) this.commit(`hive: routed ${routed} message(s)`);
     return routed;
+  }
+
+  /** A plain file of its own at `p` (not a link, a hard link or a folder). */
+  private ownFileThere(p: string): boolean {
+    try { return isPlainFile(lstatSync(p)); } catch { return false; }
+  }
+
+  /** Rename the files an agent CLI would load as instructions out of
+   *  research/ and lists/ (contextSweep.ts), which every agent writes and the
+   *  god reads. Run before each god spawn and on the deliverables scan. */
+  async sweepContext(): Promise<string[]> {
+    const root = this.root();
+    if (!root) return [];
+    try {
+      const { moved } = await sweepContextFiles([join(root, 'research'), join(root, 'lists')]);
+      if (moved.length) this.appendLog({ kind: 'context-swept', count: moved.length, paths: moved.slice(0, 20).map((p) => relative(root, p)) });
+      return moved;
+    } catch { return []; }
+  }
+
+  /** An agent's outbox and outbox/.sent as real folders inside its own
+   *  folder, or null (nothing to route). A link in place of either is
+   *  removed and logged; the agent's folder itself must not be a link. */
+  private mailFolders(agentsDir: string, id: string): { agentDir: string; outbox: string; sent: string } | null {
+    const agentDir = join(agentsDir, id);
+    const outbox = join(agentDir, 'outbox');
+    try {
+      if (lstatSync(agentDir).isSymbolicLink()) return null;
+      const st = lstatSync(outbox);
+      const sentLink = (() => { try { return lstatSync(join(outbox, '.sent')).isSymbolicLink(); } catch { return false; } })();
+      if (st.isSymbolicLink() || sentLink) {
+        this.appendLog({ kind: 'mailbox-link-removed', agentId: id, folder: st.isSymbolicLink() ? 'outbox' : 'outbox/.sent' });
+      }
+      const sent = ownDirUnder(agentDir, 'outbox', '.sent');
+      return { agentDir, outbox, sent };
+    } catch { return null; }
   }
 
   // — read helpers (for IPC / UI) —
@@ -3458,8 +3543,7 @@ export class HiveManager {
     return true;
   }
   memory(id: string): string {
-    const p = join(this.agentDir(id), 'memory.md');
-    return existsSync(p) ? readFileSync(p, 'utf8') : '';
+    return readOwnFile(join(this.agentDir(id), 'memory.md')) ?? '';
   }
   /** An imported agent's memory (shared/agentFile.ts), written before its
    *  first spawn so ensureAgent keeps it instead of seeding the template.
@@ -3467,9 +3551,9 @@ export class HiveManager {
   seedMemory(id: string, text: string): boolean {
     const dir = this.agentDir(id);
     const p = join(dir, 'memory.md');
-    if (existsSync(p)) return false;
+    if (this.ownFileThere(p)) return false;
     mkdirSync(dir, { recursive: true });
-    writeFileSync(p, this.forAgent(text), 'utf8');
+    writeOwnFile(p, this.forAgent(text));
     return true;
   }
   /** Whether an agent has recorded NON-TRIVIAL memory — i.e. has appended real
@@ -3486,7 +3570,7 @@ export class HiveManager {
       const st = await statAsync(p);
       const hit = this.memoryFlag.get(id);
       if (hit && hit.mtime === st.mtimeMs) return hit.has;
-      const has = parseMemory(await readFileAsync(p, 'utf8')).length > 0;
+      const has = parseMemory((await readOwnFileAsync(p)) ?? '').length > 0;
       this.memoryFlag.set(id, { mtime: st.mtimeMs, has });
       return has;
     } catch { return false; }
@@ -3497,7 +3581,7 @@ export class HiveManager {
     try {
       // A fresh seed is headings only (the sectioned template is ~300 chars,
       // so length no longer tells): any bullet or note means real memory.
-      return parseMemory(readFileSync(p, 'utf8')).length > 0;
+      return parseMemory(readOwnFile(p) ?? '').length > 0;
     } catch { return false; }
   }
   inbox(id: string): HiveMessage[] {
@@ -3671,9 +3755,11 @@ export class HiveManager {
     const home = join(dir, '.gemini-hive');
     const settingsPath = join(home, 'system-settings.json');
     try {
-      mkdirSync(home, { recursive: true });
+      // Inside the agent's folder, which it can write: a link in place of the
+      // home or a file is replaced, never written through (noFollowFs.ts).
+      ownDirUnder(dir, '.gemini-hive');
       const shim = join(home, 'gemini-hook.cjs');
-      writeFileSync(shim, GEMINI_HOOK_SHIM, 'utf8');
+      writeOwnFile(shim, GEMINI_HOOK_SHIM);
       const hook = (name: string, matcher?: string) => ({
         ...(matcher ? { matcher } : {}),
         sequential: true,
@@ -3696,7 +3782,7 @@ export class HiveManager {
           AfterAgent: [hook('after-agent')]
         }
       };
-      writeFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
+      writeOwnFile(settingsPath, JSON.stringify(settings, null, 2));
     } catch (e) { console.error('[hive] installGeminiHooks failed:', e); }
     return settingsPath;
   }
@@ -3723,7 +3809,9 @@ export class HiveManager {
   private installCodexHooks(dir: string, agentId: string): string {
     const home = join(dir, '.codex');
     try {
-      mkdirSync(home, { recursive: true });
+      // A real folder of the agent's own (a link left there is removed); the
+      // links inside (auth.json, packages, sessions) are the office's.
+      ownDirUnder(dir, '.codex');
       const userHome = join(this.userHome(), '.codex');
       // Symlink the user's login so the isolated home authenticates as them.
       // (config.toml is NOT symlinked — we write our own below, seeded from theirs,
@@ -3789,7 +3877,7 @@ export class HiveManager {
           config += `\n[[hooks.${ev}]]\n[[hooks.${ev}.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\ntimeout = 30\n`;
         }
       }
-      writeFileSync(join(home, 'config.toml'), config, 'utf8');
+      writeOwnFile(join(home, 'config.toml'), config);
 
       // Keep each worker's CODEX_HOME isolated while putting its rollout data
       // below Codex's standard scan roots. External usage tools can then discover
@@ -4061,13 +4149,12 @@ export class HiveManager {
     try {
       // Pi discovers extensions under its agent dir; we write to the documented
       // `extensions/` location (and keep it isolated per agent).
-      const extDir = join(home, 'extensions');
-      mkdirSync(extDir, { recursive: true });
-      writeFileSync(join(extDir, 'hive-bridge.js'), PI_EXTENSION, 'utf8');
+      const extDir = ownDirUnder(dir, '.pi-agent', 'extensions');
+      writeOwnFile(join(extDir, 'hive-bridge.js'), PI_EXTENSION);
       // A manifest so Pi auto-loads the extension on start (best-effort; harmless if
       // Pi ignores it). Kept minimal and hive-authored.
       const manifest = { name: 'munder-hive-bridge', version: '0.3.2', main: 'extensions/hive-bridge.js', auto: true };
-      writeFileSync(join(home, 'extensions.json'), JSON.stringify(manifest, null, 2), 'utf8');
+      writeOwnFile(join(home, 'extensions.json'), JSON.stringify(manifest, null, 2));
 
       const userPiDir = join(this.userHome(), '.pi', 'agent');
       // Your Pi login (`/login`: Claude, ChatGPT, Copilot, Gemini…) and the keys
@@ -4100,7 +4187,7 @@ export class HiveManager {
             const s = JSON.parse(data) as Record<string, unknown>;
             data = JSON.stringify(Object.fromEntries(Object.entries(s).filter(([k]) => ['defaultProvider', 'defaultModel', 'defaultThinkingLevel'].includes(k))), null, 2);
           }
-          writeFileSync(join(home, fileName), data, 'utf8');
+          writeOwnFile(join(home, fileName), data);
         } catch (e) {
           if ((e as NodeJS.ErrnoException).code !== 'ENOENT') console.error(`[hive] installPiHooks copy ${fileName} failed:`, e);
         }
@@ -4130,10 +4217,10 @@ export class HiveManager {
       // there and migrate it; the migration skips when tui.json already exists).
       // Per-agent dir only, the user's ~/.config/opencode is never touched.
       if (theme) {
-        mkdirSync(home, { recursive: true });
+        ownDirUnder(dir, '.opencode');
         const choice = { theme: 'system' };
-        writeFileSync(join(home, 'tui.json'), JSON.stringify({ $schema: 'https://opencode.ai/tui.json', ...choice }, null, 2), 'utf8');
-        writeFileSync(join(home, 'opencode.json'), JSON.stringify({ $schema: 'https://opencode.ai/config.json', ...choice }, null, 2), 'utf8');
+        writeOwnFile(join(home, 'tui.json'), JSON.stringify({ $schema: 'https://opencode.ai/tui.json', ...choice }, null, 2));
+        writeOwnFile(join(home, 'opencode.json'), JSON.stringify({ $schema: 'https://opencode.ai/config.json', ...choice }, null, 2));
       }
       // BOTH `plugin/` and `plugins/`. OpenCode's current docs specify `plugins/`
       // (plural); older builds — and the shape this bridge was originally written
@@ -4144,9 +4231,8 @@ export class HiveManager {
       // nudge. Writing the same ~2KB file twice costs nothing, is idempotent, and
       // is correct whichever directory the installed OpenCode actually scans.
       for (const name of ['plugin', 'plugins']) {
-        const pluginDir = join(home, name);
-        mkdirSync(pluginDir, { recursive: true });
-        writeFileSync(join(pluginDir, 'hive-bridge.js'), OPENCODE_PLUGIN, 'utf8');
+        const pluginDir = ownDirUnder(dir, '.opencode', name);
+        writeOwnFile(join(pluginDir, 'hive-bridge.js'), OPENCODE_PLUGIN);
       }
     } catch (e) { console.error('[hive] installOpenCodePlugin failed:', e); }
     return home;
@@ -4171,7 +4257,7 @@ export class HiveManager {
     const config = join(dir, 'crush.json');
     const data = join(dir, '.crush-data');
     try {
-      mkdirSync(data, { recursive: true });
+      ownDirUnder(dir, '.crush-data');
       // Override base_url → loopback for ONLY the provider whose wire-shape matches
       // the proxy (`api`): the single-upstream sidecar forwards bytes unchanged, so
       // routing a different-wire/host provider (e.g. anthropic when api='openai', or
@@ -4191,7 +4277,7 @@ export class HiveManager {
       // sits on xterm's, which follows the app theme. Set whenever the app
       // passes a theme, dark included, so both modes look the same way.
       const options = theme ? { tui: { transparent: true } } : undefined;
-      writeFileSync(config, JSON.stringify(options ? { providers, options } : { providers }, null, 2), 'utf8');
+      writeOwnFile(config, JSON.stringify(options ? { providers, options } : { providers }, null, 2));
     } catch (e) { console.error('[hive] installCrushConfig failed:', e); }
     return { config, data };
   }
@@ -4388,7 +4474,7 @@ export class HiveManager {
     const dir = join(this.agentDir(id), 'inbox');
     let files: string[];
     try { files = (await readdirAsync(dir)).filter((f) => f.endsWith('.json')).sort(); } catch { return []; }
-    const read = await Promise.all(files.map((f) => readFileAsync(join(dir, f), 'utf8').then((t) => { try { return JSON.parse(t) as HiveMessage; } catch { return null; } }, () => null)));
+    const read = await Promise.all(files.map((f) => readOwnFileAsync(join(dir, f)).then((t) => { try { return t === null ? null : JSON.parse(t) as HiveMessage; } catch { return null; } }, () => null)));
     return read.filter((m): m is HiveMessage => m !== null);
   }
 
@@ -4397,7 +4483,10 @@ export class HiveManager {
     return readdirSync(dir)
       .filter((f) => f.endsWith('.json'))
       .sort()
-      .map((f) => { try { return JSON.parse(readFileSync(join(dir, f), 'utf8')) as HiveMessage; } catch { return null; } })
+      // Agent-written folders: a link or hard link named like a message is not
+      // read (it could point at the user's credentials, and what is read here
+      // goes back into prompts and the UI).
+      .map((f) => { try { const t = readOwnFile(join(dir, f)); return t === null ? null : JSON.parse(t) as HiveMessage; } catch { return null; } })
       .filter((m): m is HiveMessage => m !== null);
   }
 
@@ -4526,7 +4615,9 @@ export class HiveManager {
   private atomicWriteJson(p: string, data: unknown): void {
     if (p.endsWith('registry.json')) this.registryCache = null;
     const tmp = `${p}.tmp-${shortRand()}`;
-    writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+    // Exclusive: never through a link someone left under the temp name. The
+    // rename replaces whatever is at `p` (a link included) without following it.
+    writeOwnFile(tmp, JSON.stringify(data, null, 2));
     renameSync(tmp, p);
   }
 

@@ -6520,6 +6520,9 @@ ipcMain.handle('deliverables:list', async () => {
   const toHost = (p: string): string => (wsl ? fromLinuxPath(p, wsl.distro, () => distroHomeUnc(wsl.distro)) : p);
   const { stat } = await import('node:fs/promises');
   const dir = join(root, DELIVERABLES_DIR);
+  // Files a CLI would load as the god's instructions (a nested CLAUDE.md,
+  // .claude/skills…) come out of research/ and lists/ (contextSweep.ts).
+  void hive.sweepContext();
   const started = Date.now();
   const { files, total, truncated } = await scanResearch(dir, wsl);
   const scanMs = Date.now() - started;
