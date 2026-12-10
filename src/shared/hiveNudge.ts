@@ -9,6 +9,8 @@
  * itself just emptied.
  */
 
+import { stripTerminalControls } from './ptySubmit';
+
 /** The fixed head of every nudge; the ids that follow differ per nudge. */
 const NUDGE_HEAD = 'You have new hive inbox message(s)';
 
@@ -39,8 +41,10 @@ export const INBOX_RULES =
 /** At most this many messages are listed; the inbox folder has the rest. */
 const NUDGE_LIST_MAX = 12;
 
+/** A field another agent wrote, made safe to type into a terminal: control
+ *  characters out (ptySubmit.ts), whitespace collapsed, length capped. */
 const oneLine = (s: string | undefined, max: number): string => {
-  const t = String(s ?? '').replace(/\s+/g, ' ').trim();
+  const t = stripTerminalControls(String(s ?? '')).replace(/\s+/g, ' ').trim();
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
 };
 
@@ -54,7 +58,7 @@ export function nudgeOrder(mail: ReadonlyArray<string | NudgeMail>): NudgeMail[]
 
 /** One message as a list entry: id · from · act · "subject" · created_at. */
 export function nudgeLine(m: NudgeMail): string {
-  const bits = [m.id];
+  const bits = [oneLine(m.id, 128)];
   if (m.from) bits.push(`from ${oneLine(m.from, 60)}`);
   if (m.act) bits.push(oneLine(m.act, 20));
   if (m.subject) bits.push(`"${oneLine(m.subject, 80).replace(/"/g, "'")}"`);

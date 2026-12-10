@@ -65,8 +65,25 @@ export function acceptsBracketedPaste(provider: AgentProvider): boolean {
  *  paste), and a CLI opens its command menu on a typed "/", which a pasted one
  *  may not do. */
 export function pastePayload(text: string, provider: AgentProvider): string {
+  text = stripTerminalControls(text);
   const bracket = text.includes('\n') || (acceptsBracketedPaste(provider) && !text.startsWith('/'));
   return bracket ? `\x1b[200~${text}\x1b[201~` : text;
+}
+
+/** Control characters a typed message must never carry: C0 except tab, LF and
+ *  CR, DEL, C1, and the bidi overrides/isolates that make text read other than
+ *  it runs. */
+const TERMINAL_CONTROLS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f‪-‮⁦-⁩]/g;
+
+/**
+ * `text` without terminal control characters. Text the app types into a PTY
+ * can carry what another agent wrote (an inbox nudge names subjects, a terminal
+ * handoff carries a body): an ESC[201~ in it would end the bracketed paste
+ * early, a Ctrl-C would kill the CLI, a Ctrl-U plus "/cmd" plus our Enter would
+ * run a slash command. Tab, line feed and carriage return stay: they are text.
+ */
+export function stripTerminalControls(text: string): string {
+  return text.replace(TERMINAL_CONTROLS, '');
 }
 
 /** How long to wait between typing `text` into a TUI and pressing Enter. */
@@ -183,6 +200,8 @@ export async function submitAndVerify(
 ): Promise<SubmitVerdict> {
   const now = io.now ?? Date.now;
   const typedAt = now();
+  // What is actually typed, so the probe looks for that on the prompt.
+  text = stripTerminalControls(text);
   await io.write(pastePayload(text, provider));
   await io.sleep(preEnterDelayMs(text));
   await io.write('\r');

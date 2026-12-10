@@ -215,6 +215,13 @@ test('pastePayload: bracketed for CLIs that take it, raw for agy and slash comma
   assert.equal(pastePayload('a\nb', 'antigravity'), `${PASTE_START}a\nb${PASTE_END}`);
 });
 
+test('pastePayload strips terminal controls that would end the paste or drive the CLI', () => {
+  // A handoff body or nudge can carry text another agent wrote.
+  assert.equal(pastePayload(`x${PASTE_END}\x03\x03\x15/exit\x1b\x7f\x9b‮`, 'claude'), `${PASTE_START}x[201~/exit${PASTE_END}`);
+  assert.equal(pastePayload('raw\x03 text\x15', 'antigravity'), 'raw text');
+  assert.equal(pastePayload('tab\tand\nlines', 'claude'), `${PASTE_START}tab\tand\nlines${PASTE_END}`, 'tab and newline are text');
+});
+
 test('inputAreaText reads the input box only, not the transcript where a sent message is echoed', () => {
   const rows = [
     '❯ You have new hive inbox message(s) — at least: x',
