@@ -46,3 +46,17 @@ test('every way a temp is let go persists released', () => {
     assert.match(before, /markTempReleased\((id|workerId)\)/, `no markTempReleased before: ${marker}`);
   }
 });
+
+test('a temp back in a fresh session gets its task again, marked as a restart', () => {
+  const { restartedTempOrder, RESTARTED_TEMP_PREFIX } = loadTs('src/main/tempWorkers.ts');
+  const body = restartedTempOrder('  Fix the login bug  ', 'alice');
+  assert.ok(body.startsWith('[RESTARTED — fresh session, previous context lost; check your branch/worktree for progress]'));
+  assert.ok(body.startsWith(RESTARTED_TEMP_PREFIX));
+  assert.match(body, /\n\nFix the login bug\n\n/);
+  assert.match(body, /outbox message to alice with "act":"done"/);
+});
+
+test('pty:spawn re-sends the task only when the session was not resumed', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  assert.match(src, /if \(res\.ok && tempId && temp && res\.resumed !== true\) redeliverTempOrder\(tempId, temp\);/);
+});

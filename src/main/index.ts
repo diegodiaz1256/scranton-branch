@@ -184,7 +184,7 @@ import { appendWorkLog, terminalTail, workerExitNotice, workLogLine, type WorkLo
 import { WorkSwitchClearer } from './workSwitch';
 import { detectWorkSwitches } from '../shared/workSwitch';
 import { clearCommandForProvider } from '../shared/providerAutomation';
-import { latestDone, archiveRequestProblem, legacyTemps, tempRevival } from './tempWorkers';
+import { latestDone, archiveRequestProblem, legacyTemps, tempRevival, restartedTempOrder } from './tempWorkers';
 import { agentTempProblem, changedAccess, cloneProblem, inheritedAccess, parseAnswerer, tempQuotaOf, tempsAtOnce, withoutAccess, type AccessConfig, type Answerer } from '../shared/agentTemps';
 import { FreezeMonitor, instrumentEvents, instrumentIpc, instrumentTimers, type FreezeEntry } from './freezeLog';
 import { bothEnv } from '../shared/envName';
@@ -4409,6 +4409,7 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
         });
         console.log(`[worker] restored temp ${tempId} is tracked again (pty ${opts.id})`);
       }
+      if (res.ok && tempId && temp && res.resumed !== true) redeliverTempOrder(tempId, temp);
       return res;
     })
     .then((res) => {
@@ -4452,6 +4453,30 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
     clearTimeout(timer);
   }
 });
+
+/** A temp came back (Restore team, a restart, the wake revive) in a fresh
+ *  session: its conversation, and with it the work order, is gone. It used to
+ *  sit at 0% context with nobody told. Send the objective again, marked as a
+ *  restart, and tell whoever started it. Best-effort. */
+function redeliverTempOrder(tempId: string, temp: TempHiring): void {
+  const boss = temp.hiredBy === 'agent' && temp.parent ? temp.parent : 'god';
+  const objective = temp.objective?.trim();
+  try {
+    if (objective) {
+      hive.send({ to: tempId, conversation: `worker-${temp.reqId}`, act: 'request', subject: 'Restarted: your task again', body: restartedTempOrder(objective, boss) }, boss);
+    }
+    informOwner(
+      temp.hiredBy === 'agent' ? temp.parent : undefined,
+      `[temp restarted — fresh session] ${tempId}`,
+      `${tempId} was started again without its earlier conversation (context lost). `
+      + (objective ? 'Its task was sent to it again; it will check its branch for what it already did.' : 'No task was recorded for it, so it has nothing to do until you send one.'),
+      temp.slack
+    );
+    console.log(`[worker] ${tempId} restarted in a fresh session; ${objective ? 'task re-sent' : 'no task recorded'}`);
+  } catch (e) {
+    console.error('[worker] re-sending a restarted temp\'s task failed:', e);
+  }
+}
 
 /** Persist that a temp was let go for good, so nothing but the human's Reopen
  *  starts it again (tempRevival). Best-effort. */

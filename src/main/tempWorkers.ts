@@ -67,6 +67,19 @@ export function tempRevival(
   return reopen ? 'regular' : 'refuse';
 }
 
+/** The prefix of the work order re-sent to a temp that came back in a FRESH
+ *  session (restored or restarted without its conversation). */
+export const RESTARTED_TEMP_PREFIX = '[RESTARTED — fresh session, previous context lost; check your branch/worktree for progress]';
+
+/** The work order re-sent to a temp that came back without its conversation:
+ *  its original objective, so it does not sit idle at 0% context with nobody
+ *  told, plus how to finish. `boss` is who its done goes to. */
+export function restartedTempOrder(objective: string, boss: string): string {
+  return `${RESTARTED_TEMP_PREFIX} Your terminal was started again and your earlier conversation is gone. `
+    + `Check \`git status\` and \`git log\` in your folder to see what you already did, then carry on with the task below.\n\n`
+    + `${objective.trim()}\n\n[WORKER COMPLETION] When finished, signal done by sending ONE outbox message to ${boss} with "act":"done" and a short result summary. Do NOT push to any remote.`;
+}
+
 /** Why `requester` may NOT archive agent `id` through archive-requests, or
  *  null when it may: only a temp it started itself. `requester` unset is the
  *  orchestrator (the hive's archive-requests/), which owns the temps it hired
