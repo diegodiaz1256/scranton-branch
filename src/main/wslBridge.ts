@@ -70,6 +70,10 @@ rl.on('line', (line) => {
 rl.on('close', () => process.exit(0));
 `;
 
+function sameTarget(a: BridgeTarget, b: BridgeTarget): boolean {
+  return 'path' in a ? 'path' in b && a.path === b.path : 'port' in b && a.port === b.port;
+}
+
 export interface BridgePorts { [name: string]: number | 'direct' | string }
 
 /** Tries after a failed connect to the Windows service, and the pause before
@@ -261,9 +265,18 @@ export class WslBridge {
    * Make sure `l` is bridged, adding it to a running bridge when it is new (a
    * service that started after the first agent, a Slack reply server, an
    * agent's own proxy sidecar), and resolve with where it listens inside WSL.
-   * A listener is known by its name: a new target port means a new name.
+   * A listener is known by its name; a known name with a new target is led
+   * there from now on.
    */
   async ensure(l: { name: string; port: number; target: BridgeTarget }): Promise<number | string> {
+    // Same listener, new destination (the hook server's pipe is per office):
+    // lead the port agents already hold to the new one. Connections are
+    // routed by listener at connect time, so only new ones follow.
+    const known = this.listeners.find((x) => x.name === l.name);
+    if (known && !sameTarget(known.target, l.target)) {
+      this.log(`[wsl-bridge ${this.distro}] ${l.name} now leads to ${'path' in l.target ? l.target.path : `port ${l.target.port}`}`);
+      known.target = l.target;
+    }
     // A listener that did not bind last time (port taken, error) is tried again.
     if (this.ready && typeof this.ports[l.name] === 'string') {
       const i = this.listeners.findIndex((x) => x.name === l.name);
