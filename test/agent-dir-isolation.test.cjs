@@ -155,3 +155,42 @@ test('pi/agy bubblewrap: the agents folder is read-only, its own reopened, a lat
   assert.ok(own.some(([, i]) => i > ro[1]), 'its own folder reopened after');
   assert.ok(!pairs(a, '--bind-try').some(([p]) => p === '/o/hive'), 'not the hive root');
 });
+
+test('a shared folder swapped for a link is put back as a real folder before a worker gets it', async (t) => {
+  const { home, project, root, spawn } = office(t);
+  await spawn({ id: 'a', name: 'A', cwd: project });
+  // What god (or an agent started in the office) could do: lists -> elsewhere.
+  const target = path.join(home, 'elsewhere');
+  fs.mkdirSync(target);
+  fs.writeFileSync(path.join(target, 'keep.txt'), 'x');
+  const lists = path.join(root, 'lists');
+  fs.rmSync(lists, { recursive: true, force: true });
+  fs.symlinkSync(target, lists, process.platform === 'win32' ? 'junction' : 'dir');
+  // A planted .mcp.json link in research/ is not written through either.
+  const victim = path.join(home, 'victim.json');
+  fs.writeFileSync(victim, '');
+  const mcp = path.join(root, 'research', '.mcp.json');
+  fs.rmSync(mcp, { force: true });
+  let fileLink = true;
+  try { fs.symlinkSync(victim, mcp, 'file'); } catch { fileLink = false; } // Windows without the privilege
+
+  const s = await spawn({ id: 'b', name: 'B', cwd: project });
+  assert.equal(fs.lstatSync(lists).isSymbolicLink(), false, 'the link is gone');
+  assert.ok(fs.statSync(lists).isDirectory());
+  assert.equal(fs.readFileSync(path.join(target, 'keep.txt'), 'utf8'), 'x', 'its target untouched');
+  assert.ok(s.sandbox.filesystem.allowWrite.includes(lists));
+  assert.equal(canWrite(s, project, path.join(target, 'x')), false);
+  if (fileLink) {
+    assert.equal(fs.readFileSync(victim, 'utf8'), '', 'not written through the link');
+    assert.equal(fs.lstatSync(mcp).isSymbolicLink(), false);
+  }
+});
+
+test('a shared path that is not a folder is left out of the writable set', async (t) => {
+  const { project, root, spawn } = office(t);
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(path.join(root, 'lists'), 'not a folder');
+  const s = await spawn({ id: 'a', name: 'A', cwd: project });
+  assert.ok(!s.sandbox.filesystem.allowWrite.includes(path.join(root, 'lists')));
+  assert.ok(s.sandbox.filesystem.allowWrite.includes(path.join(root, 'research')));
+});

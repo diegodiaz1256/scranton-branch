@@ -2089,7 +2089,12 @@ export class HiveManager {
    * tasks.json (files at the root, where its Bash edits need the folder), and
    * its queues spawn-requests/ and archive-requests/ sit there. The other
    * agents' folders are denied to it one by one (otherAgentDirs), which only
-   * covers the ones that exist when it starts.
+   * covers the ones that exist when it starts (Claude Code only: Codex has no
+   * denyWrite, so a Codex orchestrator still writes every agent's folder).
+   * Known limits, on purpose: it can still swap research/ or lists/ for a
+   * link between two of a worker's spawns or Bash calls (checked at spawn
+   * only, sharedHiveDir), and an agent hired after it started is writable
+   * to it (its .claude/skills, memory.md) until it restarts.
    *
    * The shared folders are created here: the sandbox cannot let an agent
    * create one in a root it may not write. Each gets the inert .mcp.json the
@@ -2097,20 +2102,38 @@ export class HiveManager {
    * on a placeholder there); the hive's .gitignore already covers it.
    */
   private sandboxWritableDirs(meta: AgentMeta, dir: string, root: string, extra?: string[]): string[] {
-    const shared = meta.isGod ? [root] : SHARED_HIVE_DIRS.map((d) => join(root, d));
-    if (!meta.isGod) {
-      for (const d of shared) {
-        try {
-          mkdirSync(d, { recursive: true });
-          const mcpJson = join(d, '.mcp.json');
-          let size = -1;
-          try { size = statSync(mcpJson).size; } catch { /* missing */ }
-          if (size <= 0) writeFileSync(mcpJson, '{ "mcpServers": {} }\n', 'utf8');
-        } catch { /* next spawn */ }
-      }
-    }
+    const shared = meta.isGod ? [root] : SHARED_HIVE_DIRS.map((d) => this.sharedHiveDir(root, d)).filter((d): d is string => !!d);
     const out = [dir, ...shared, ...(extra ?? [])].filter((d) => typeof d === 'string' && d.length > 0);
     return Array.from(new Set(out));
+  }
+
+  /**
+   * <root>/<name> as a real folder of the hive, made if missing, or null.
+   * Whoever may write the hive root (the orchestrator, an agent started in
+   * the office) could swap it for a link (`ln -s ~ lists`): every worker's
+   * sandbox would then bind and write where it points. A link or junction is
+   * removed without following it and the folder made again; anything else
+   * that is not a folder inside the root is left out of the writable set.
+   * Its .mcp.json likewise: written only as a plain file of our own.
+   */
+  private sharedHiveDir(root: string, name: string): string | null {
+    const d = join(root, name);
+    const dropLink = (p: string): void => {
+      try { if (lstatSync(p).isSymbolicLink()) { try { unlinkSync(p); } catch { rmSync(p, { force: true }); } } } catch { /* missing */ }
+    };
+    try {
+      dropLink(d);
+      mkdirSync(d, { recursive: true });
+      if (!lstatSync(d).isDirectory()) return null;
+      const fold = (p: string): string => process.platform === 'win32' ? p.toLowerCase() : p;
+      if (fold(realpathSync(d)) !== fold(join(realpathSync(root), name))) return null;
+      const mcpJson = join(d, '.mcp.json');
+      dropLink(mcpJson);
+      let size = -1;
+      try { const s = lstatSync(mcpJson); size = s.isFile() ? s.size : 1; } catch { /* missing */ }
+      if (size === 0 || size === -1) { try { writeFileSync(mcpJson, '{ "mcpServers": {} }\n', { encoding: 'utf8', flag: 'w' }); } catch { /* next spawn */ } }
+      return d;
+    } catch { return null; }
   }
 
   /**
