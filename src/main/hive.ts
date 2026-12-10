@@ -3214,13 +3214,15 @@ export class HiveManager {
     this.emitMessage(msg, targets);
     // Main-process observer (e.g. the closing-time controller watching for the
     // team's ACKs and the god's COMPLETE). Best-effort, never breaks routing.
-    try { this.routedObserver?.(msg, targets); } catch { /* observer error */ }
+    try { this.routedObserver?.(msg, targets, delivered); } catch { /* observer error */ }
   }
 
-  /** Observer invoked for EVERY routed message with its resolved targets.
-   *  Used by main-process features that react to hive traffic (closing time). */
-  private routedObserver: ((msg: HiveMessage, targets: string[]) => void) | null = null;
-  setRoutedObserver(cb: ((msg: HiveMessage, targets: string[]) => void) | null): void {
+  /** Observer invoked for EVERY routed message with its resolved targets and
+   *  the agents that actually took it (after any re-route to a successor).
+   *  Used by main-process features that react to hive traffic (closing time,
+   *  the mid-turn mail note). */
+  private routedObserver: ((msg: HiveMessage, targets: string[], delivered: string[]) => void) | null = null;
+  setRoutedObserver(cb: ((msg: HiveMessage, targets: string[], delivered: string[]) => void) | null): void {
     this.routedObserver = cb;
   }
 

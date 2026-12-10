@@ -45,6 +45,12 @@ own.
 The drain runs on every store change (debounced 200 ms, so a burst of PTY output
 coalesces) plus a 3 s backstop tick.
 
+**Mail that arrives mid-turn** is not typed at all. The nudge waits for idle, so an
+agent in a long turn used to see new mail only at its end. Main now puts one
+coalesced note on the steer lane (`src/main/mailSteer.ts`): hook `additionalContext`
+on the agent's next `PostToolUse`/`UserPromptSubmit`, listing the new messages oldest
+first. The note is taken back at `Stop`, and the idle nudge covers that mail instead.
+
 ## 2. What the drain checks
 
 The front of an agent's MD queue is delivered only when **all** of these hold:

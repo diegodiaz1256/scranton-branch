@@ -182,6 +182,7 @@ import { clearWorkerScratch } from './workerScratch';
 import { speak as speakAloud, stopSpeaking } from './speak';
 import { appendWorkLog, terminalTail, workerExitNotice, workLogLine, type WorkLogEntry } from './workLog';
 import { WorkSwitchClearer } from './workSwitch';
+import { MailSteer } from './mailSteer';
 import { detectWorkSwitches } from '../shared/workSwitch';
 import { clearCommandForProvider } from '../shared/providerAutomation';
 import { latestDone, archiveRequestProblem, legacyTemps } from './tempWorkers';
@@ -466,6 +467,9 @@ function standingGoalFromRoster(agentId: string): string | null {
 // background window can't leave a worker parked on an unread inbox forever).
 // HookServer feeds it the hook stream so a permission/HITL prompt blocks nudges.
 const workerWake = new WorkerWakeWatchdog();
+// Mail that lands while an agent is mid-turn reaches it as one coalesced steer
+// note at its next tool call (mailSteer.ts); idle agents get the inbox nudge.
+const mailSteer = new MailSteer(control);
 // HookServer needs BOTH: Oscar's control registry (HITL pause/gate/steer/halt via
 // hook returns) AND Jim's breaker (feed recordToolUse on each PostToolUse).
 const hookServer = new HookServer(
@@ -475,7 +479,10 @@ const hookServer = new HookServer(
   control,
   breaker,
   standingGoalFromRoster,
-  (agentId, event, message) => workerWake.noteHook(agentId, event, message)
+  (agentId, event, message) => {
+    workerWake.noteHook(agentId, event, message);
+    mailSteer.noteHook(agentId, event);
+  }
 );
 // Subagents agents start (Task/Agent tool), for Temps.
 hookServer.onSubagentsChanged = () => { try { liveWebContents()?.send('subagents:changed', hookServer.subagents.list()); } catch { /* window gone */ } };
@@ -7410,7 +7417,10 @@ const closingTime = new ClosingTimeController(
   // at their next hook boundary instead of waiting for a Stop.
   control
 );
-hive.setRoutedObserver((msg, targets) => closingTime.onRouted(msg, targets));
+hive.setRoutedObserver((msg, targets, delivered) => {
+  closingTime.onRouted(msg, targets);
+  mailSteer.onDelivered(msg, delivered);
+});
 ipcMain.handle('app:startClosingTime', () => closingTime.start());
 ipcMain.handle('app:cancelClosingTime', () => closingTime.cancel());
 

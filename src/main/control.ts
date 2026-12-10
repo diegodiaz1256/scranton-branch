@@ -37,7 +37,8 @@ interface AgentControl {
   halted: boolean;
   autoDeliveryPaused: boolean;
   gatedTools: Set<string>;
-  steerQueue: string[];
+  /** `key` marks a note that a newer one with the same key replaces in place. */
+  steerQueue: Array<{ text: string; key?: string }>;
 }
 
 export class ControlRegistry {
@@ -75,10 +76,17 @@ export class ControlRegistry {
     const c = this.ensure(id);
     if (on) c.gatedTools.add(tool); else c.gatedTools.delete(tool);
   }
-  steer(id: string, text: string): void {
+  /** Queue a note for the agent's next hook boundary. With a `key`, a note
+   *  still queued under the same key is replaced in place instead (one
+   *  coalesced note, e.g. the mail that arrived mid-turn, keeps its slot). */
+  steer(id: string, text: string, key?: string): void {
     const t = text.trim();
     if (!t) return;
     const q = this.ensure(id).steerQueue;
+    if (key !== undefined) {
+      const at = q.findIndex((n) => n.key === key);
+      if (at >= 0) { q[at] = { text: t.slice(0, 10000), key }; return; }
+    }
     if (q.length >= MAX_PENDING_STEERS) {
       // Drop the oldest so the newest instruction still reaches the next hook
       // boundary. Log a breadcrumb so a note silently falling off the front is
@@ -86,7 +94,16 @@ export class ControlRegistry {
       console.warn(`[control] ${id}: steer queue full (${MAX_PENDING_STEERS}) — dropping oldest note`);
       q.shift(); // keep the newest note, drop the oldest
     }
-    q.push(t.slice(0, 10000)); // hook additionalContext cap
+    q.push({ text: t.slice(0, 10000), ...(key !== undefined ? { key } : {}) }); // hook additionalContext cap
+  }
+  /** Is a note with this key still waiting for a hook boundary? */
+  hasSteer(id: string, key: string): boolean {
+    return this.map.get(id)?.steerQueue.some((n) => n.key === key) ?? false;
+  }
+  /** Take back a keyed note that has not been delivered yet. */
+  dropSteer(id: string, key: string): void {
+    const c = this.map.get(id);
+    if (c) c.steerQueue = c.steerQueue.filter((n) => n.key !== key);
   }
   /** Request a graceful stop at the next hook boundary. */
   halt(id: string): void { this.ensure(id).halted = true; }
@@ -113,7 +130,7 @@ export class ControlRegistry {
   }
 
   /** Dequeue one pending steer note for delivery, or undefined. */
-  takeSteer(id: string): string | undefined { return this.map.get(id)?.steerQueue.shift(); }
+  takeSteer(id: string): string | undefined { return this.map.get(id)?.steerQueue.shift()?.text; }
 
   snapshot(id: string): AgentControlSnapshot {
     const c = this.map.get(id);
