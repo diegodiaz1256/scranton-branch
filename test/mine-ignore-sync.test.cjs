@@ -1,29 +1,34 @@
 'use strict';
 
 /**
- * The list of files kept out of an agent's mempalace/git index exists TWICE:
- * `src/main/hive.ts` writes it when an agent spawns, `src/main/memory.ts` writes
- * it on every mine cycle — and only the latter reaches agents that are not
- * currently running. Both carry a "MUST STAY IN SYNC" comment, which is exactly
- * the kind of invariant that drifts silently: adding a line to one file alone
- * has no visible symptom until a repo bloats again (PR #128: 7.5GB of .git from
- * versioned Codex transcripts). Pin it.
+ * The list of files kept out of an agent's mempalace/git index used to exist
+ * TWICE: `src/main/hive.ts` wrote it when an agent spawned, `src/main/memory.ts`
+ * wrote it on every mine cycle (the only path that reaches agents that are not
+ * running). Two copies drift silently: adding a line to one alone has no
+ * visible symptom until a repo bloats again (PR #128: 7.5GB of .git from
+ * versioned Codex transcripts). Both now import the one list and writer in
+ * `src/main/mineIgnore.ts`. Pin that: one definition, both callers use it.
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const read = (rel) => {
-  const src = fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
-  const m = src.match(/const MINE_IGNORE_LINES = (\[[^\]]*\]);/);
-  assert.ok(m, `MINE_IGNORE_LINES not found in ${rel}`);
-  return JSON.parse(m[1].replace(/'/g, '"'));
-};
+const src = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
+const DEF = /const MINE_IGNORE_LINES\b/;
 
-test('MINE_IGNORE_LINES is identical in hive.ts and memory.ts', () => {
-  const fromHive = read('src/main/hive.ts');
-  const fromMemory = read('src/main/memory.ts');
-  assert.deepEqual(fromMemory, fromHive);
-  assert.ok(fromHive.includes('.codex/'), 'Codex homes must stay out of the index');
+test('MINE_IGNORE_LINES has one definition, shared by hive.ts and memory.ts', () => {
+  assert.match(src('src/main/mineIgnore.ts'), DEF, 'the list lives in mineIgnore.ts');
+  for (const rel of ['src/main/hive.ts', 'src/main/memory.ts']) {
+    const s = src(rel);
+    assert.doesNotMatch(s, DEF, `${rel} must not keep its own copy of the list`);
+    assert.match(s, /import \{[^}]*\bensureMineIgnore\b[^}]*\} from '\.\/mineIgnore'/, `${rel} uses the shared writer`);
+  }
+});
+
+test('Codex homes stay out of the index', () => {
+  const m = src('src/main/mineIgnore.ts').match(/const MINE_IGNORE_LINES[^=]*= (\[[^\]]*\]);/);
+  assert.ok(m, 'MINE_IGNORE_LINES literal not found in mineIgnore.ts');
+  const lines = JSON.parse(m[1].replace(/'/g, '"'));
+  assert.ok(lines.includes('.codex/'), 'Codex homes must stay out of the index');
 });
