@@ -319,6 +319,19 @@ export function runInDistro(distro: string, cmd: string, args: string[], cwd = '
   return execFileSync(c.file, c.args, { encoding: 'utf8', windowsHide: true, timeout: 30_000 }).trim();
 }
 
+/** The wsl.exe arguments that run a system tool (`ln`, `sh`, `mkdir`) inside
+ *  `distro` directly: no login shell, no nvm (WSL_PRELUDE), which cost ~100 ms
+ *  of each call. Only for tools every distro has in /usr/bin or /bin. */
+export function wslDirectArgs(distro: string, file: string, args: string[], cwd = '/'): string[] {
+  return ['-d', distro, '--cd', cwd, '--exec', file, ...args];
+}
+
+/** runInDistro for a system tool (wslDirectArgs): still sync, but about half
+ *  the wait. */
+export function runInDistroDirect(distro: string, file: string, args: string[], cwd = '/'): string {
+  return execFileSync('wsl.exe', wslDirectArgs(distro, file, args, cwd), { encoding: 'utf8', windowsHide: true, timeout: 30_000 }).trim();
+}
+
 /** runInDistro without blocking: for anything the main process does while
  *  the UI is up (a sync wsl.exe call freezes every window until it returns). */
 export function runInDistroAsync(distro: string, cmd: string, args: string[], cwd = '~'): Promise<string> {
