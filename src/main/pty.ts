@@ -7,7 +7,7 @@ import { ensureKilled, hardKillTree } from './procKill';
 import { expandTilde } from './fs';
 import { buildPtyEnv } from './ptyEnv';
 import { homedir } from 'node:os';
-import { agentWslPlace, linuxizeText, spillLongArgs, toLinuxPath, wslCommand } from './wsl';
+import { agentWslPlace, linuxizeEnvValue, hasWindowsPath, linuxizeText, spillLongArgs, wslCommand } from './wsl';
 import { spawnSize, type PtySize } from '../shared/ptySize';
 import { isRepaintEcho, repaintEchoUntil } from '../shared/ptyRepaint';
 import { appEnv } from '../shared/envName';
@@ -700,10 +700,7 @@ export class PtyManager {
         const env: Record<string, string> = { TERM: 'xterm-256color', COLORTERM: 'truecolor' };
         for (const [k, v] of Object.entries(opts.env ?? {})) {
           if (DROP.has(k) || typeof v !== 'string') continue;
-          // A value that IS a Windows path (KG_ROOT, KG_CLI…) may hold spaces.
-          env[k] = /^[A-Za-z]:[\\/]/.test(v) && !v.includes(';')
-            ? toLinuxPath(v, wsl.distro) ?? v
-            : linuxizeText(v, wsl.distro);
+          env[k] = linuxizeEnvValue(v, wsl.distro);
         }
         env.HIVE_NODE = 'node';
         const cmd = typeof opts.shellScript === 'string' ? 'bash' : opts.command;
@@ -879,7 +876,7 @@ export class PtyManager {
       // Text the app types into a WSL agent (attachments, Slack files, work
       // orders) names Windows files: give their paths as the distro sees them.
       // Single keystrokes never hold a whole path, so typing is untouched.
-      s.proc.write(s.wslDistro && data.includes(':\\') ? linuxizeText(data, s.wslDistro) : data);
+      s.proc.write(s.wslDistro && hasWindowsPath(data) ? linuxizeText(data, s.wslDistro) : data);
       return { ok: true };
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };

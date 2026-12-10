@@ -101,17 +101,36 @@ export function fromLinuxPath(p: string, distro: string, home?: () => string | n
  *  values), and every Windows drive path to its /mnt/<drive> path: inside the
  *  distro that is the only way to reach it (the app's resources, userData). A
  *  quoted drive path may hold spaces ("C:\Program Files\…"); an unquoted one
- *  ends at the first space. */
+ *  ends at the first space. The same holds for a UNC path of `distro`. */
 export function linuxizeText(text: string, distro: string): string {
-  const re = new RegExp(`[\\\\/]{2}(?:wsl\\.localhost|wsl\\$)[\\\\/]${distro.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}((?:[\\\\/][^\\s"'\`<>|]*)?)`, 'gi');
+  // The distro name must end there: distro `Ubuntu` is not `Ubuntu-22.04`.
+  const unc = `[\\\\/]{2}(?:wsl\\.localhost|wsl\\$)[\\\\/]${distro.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[\\\\/\\s"'\`<>|]|$)`;
+  const quoted = new RegExp(`(["'\`])${unc}((?:[\\\\/][^"'\`\\r\\n]*)?)\\1`, 'gi');
+  const re = new RegExp(`${unc}((?:[\\\\/][^\\s"'\`<>|]*)?)`, 'gi');
+  const linux = (rest: string): string => (rest ? rest.replace(/\\/g, '/') : '/');
   const drive = (d: string, rest: string): string => {
     const r = rest.replace(/\\/g, '/').replace(/\/+$/, '');
     return `/mnt/${d.toLowerCase()}${r ? `/${r}` : ''}`;
   };
   return text
-    .replace(re, (_m, rest: string) => (rest ? rest.replace(/\\/g, '/') : '/'))
+    .replace(quoted, (_m, q: string, rest: string) => `${q}${linux(rest)}${q}`)
+    .replace(re, (_m, rest: string) => linux(rest))
     .replace(/(["'`])([A-Za-z]):\\([^"'`\r\n]*)\1/g, (_m, q: string, d: string, rest: string) => `${q}${drive(d, rest)}${q}`)
     .replace(/(^|[\s=(:,;])([A-Za-z]):\\([^\s"'`<>|]*)/g, (_m, pre: string, d: string, rest: string) => `${pre}${drive(d, rest)}`);
+}
+
+/** An environment value for a process inside `distro`. A value that IS one
+ *  path (KG_ROOT, KG_CLI, HIVE_ROOT…), a drive path or a UNC path, may hold
+ *  spaces and is translated whole; anything else goes through linuxizeText. */
+export function linuxizeEnvValue(v: string, distro: string): string {
+  if (!v.includes(';') && (/^[A-Za-z]:[\\/]/.test(v) || parseWslPath(v))) return toLinuxPath(v, distro) ?? v;
+  return linuxizeText(v, distro);
+}
+
+/** Does this text name a Windows path linuxizeText would rewrite (a drive
+ *  path or a WSL UNC path)? Cheap, for every write into a terminal. */
+export function hasWindowsPath(text: string): boolean {
+  return text.includes(':\\') || /[\\/]{2}wsl(?:\.localhost|\$)[\\/]/i.test(text);
 }
 
 /**
