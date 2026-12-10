@@ -5459,6 +5459,10 @@ function wslBridgeFor(distro: string): WslBridge {
     console.warn(`[wsl-bridge ${distro}] ${misses} hook calls in a row got no answer from the office`);
     breakerToast('The office is not answering WSL hooks', `Agents in ${distro} could not reach the app (${misses} calls in a row). Their shell calls without an OS sandbox are refused until it answers again.`);
   };
+  b.onPortMoved = (name, before, now) => {
+    if (name !== 'hooks') return; // the bridge logs every move
+    breakerToast('WSL agents lost the office', `The bridge into ${distro} could not get back port ${before} (now ${now}). Agents started before cannot reach the app: restart them.`);
+  };
   wslBridges.set(distro, b);
   return b;
 }

@@ -60,6 +60,48 @@ test('a bridge that dies is relaunched on its own, on the port agents hold', asy
   assert.equal(await say(port), 'office');
 });
 
+test('a relaunch that cannot take back the hooks port fails and is tried again, never moving silently', async (t) => {
+  const a = await service(t, 'office');
+  const bridge = new WslBridge('Local', []);
+  bridge.relaunchMs = [100, 100, 100];
+  const moved = [];
+  bridge.onPortMoved = (...m) => moved.push(m);
+  t.after(() => bridge.stop());
+  const port = await bridge.ensure({ name: 'hooks', port: 0, target: { port: a } });
+  // The dead bridge's port is held by something else for a while.
+  bridge.proc.kill();
+  await new Promise((r) => setTimeout(r, 50));
+  const squatter = net.createServer().listen(port, '127.0.0.1');
+  await new Promise((r) => squatter.once('listening', r));
+  // Strict relaunches wait ~5s each for the port; free it during the second.
+  await new Promise((r) => setTimeout(r, 6500));
+  assert.equal(bridge.ports.hooks, undefined, 'not up on another port');
+  await new Promise((r) => squatter.close(r));
+  for (let i = 0; i < 200 && bridge.ports.hooks !== port; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(bridge.ports.hooks, port);
+  assert.deepEqual(moved, []);
+  assert.equal(await say(port), 'office');
+});
+
+test('a port that moves anyway is reported', async (t) => {
+  const a = await service(t, 'office');
+  const bridge = new WslBridge('Local', []);
+  bridge.relaunchMs = [];
+  const moved = [];
+  bridge.onPortMoved = (...m) => moved.push(m);
+  t.after(() => bridge.stop());
+  const port = await bridge.ensure({ name: 'hooks', port: 0, target: { port: a } });
+  bridge.proc.kill();
+  await new Promise((r) => setTimeout(r, 300));
+  const squatter = net.createServer().listen(port, '127.0.0.1');
+  await new Promise((r) => squatter.once('listening', r));
+  t.after(() => squatter.close());
+  // No relaunch left: the next agent start binds anywhere, and says so.
+  const now = await bridge.ensure({ name: 'hooks', port: 0, target: { port: a } });
+  assert.notEqual(now, port);
+  assert.deepEqual(moved, [['hooks', port, now]]);
+});
+
 test('a bridge that dies is left down when nothing needs it, or after stop()', async (t) => {
   const a = await service(t, 'office');
   const bridge = new WslBridge('Local', []);

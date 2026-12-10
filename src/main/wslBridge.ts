@@ -54,9 +54,16 @@ const listen = (l, cb) => {
     s.on('error', () => {});
   });
   // prefer: the port an any-port listener had before this bridge restarted
-  // (running agents still hold it). Taken now: any port will do.
+  // (running agents still hold it). strict (a relaunch): that port, or the
+  // fixed one, is waited for a few seconds (the dead bridge's node may still
+  // hold it) and is otherwise a failure. Not strict: any port will do.
   let want = l.port || l.prefer || 0;
+  let waits = 0;
   srv.on('error', (e) => {
+    if (l.strict && want) {
+      if (e.code === 'EADDRINUSE' && ++waits <= 20) { setTimeout(() => srv.listen(want, '127.0.0.1'), 250); return; }
+      return cb('failed:' + e.code);
+    }
     if (!l.port && want) { want = 0; srv.listen(0, '127.0.0.1'); return; }
     cb(e.code === 'EADDRINUSE' ? 'direct' : 'failed:' + e.code);
   });
@@ -210,6 +217,11 @@ export class WslBridge {
   private everReady = false;
   private relaunches = 0;
   private relaunchTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The next start() is a relaunch: every port agents hold must come back. */
+  private relaunching = false;
+  /** A port agents hold changed anyway (the bridge could not get it back):
+   *  agents started before keep a HIVE_SOCK or URL that leads nowhere. */
+  onPortMoved?: (name: string, before: number, now: number | string) => void;
   /** Pause before relaunch n (ms); none left: wait for the next agent. */
   relaunchMs: readonly number[] = [1000, 2000, 5000, 10_000, 30_000];
   /** Whether anything still needs the bridge (live agents in the distro).
@@ -235,8 +247,10 @@ export class WslBridge {
     if (this.ready) return this.ready;
     this.stopped = false;
     if (this.relaunchTimer) { clearTimeout(this.relaunchTimer); this.relaunchTimer = null; }
+    const strict = this.relaunching;
+    this.relaunching = false;
     this.ready = new Promise<BridgePorts>((resolve, reject) => {
-      const spec = JSON.stringify(this.listeners.map((l) => this.spec(l)));
+      const spec = JSON.stringify(this.listeners.map((l) => this.spec(l, strict)));
       const inv = wslCommand(this.distro, '/', 'node', ['-e', BRIDGE_SCRIPT, spec]);
       const p = spawn(inv.file, inv.args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       this.proc = p;
@@ -288,6 +302,15 @@ export class WslBridge {
         let m: { t: string; c?: number; n?: string; b?: string; ports?: BridgePorts };
         try { m = JSON.parse(line); } catch { return; }
         if (m.t === 'ready' && m.ports) {
+          // A relaunch that could not take back a port agents hold is a failed
+          // relaunch (tried again later), not a silent move to a new port.
+          const lost = strict ? [...this.boundBefore].filter(([n, port]) => m.ports![n] !== undefined && m.ports![n] !== port) : [];
+          if (lost.length) {
+            this.log(`[wsl-bridge ${this.distro}] relaunch could not get back ${lost.map(([n, port]) => `${n} port ${port} (${m.ports![n]})`).join(', ')}`);
+            if (!settled) { settled = true; clearTimeout(timer); reject(new Error(`the WSL bridge into ${this.distro} could not take back its ports`)); }
+            try { p.kill(); } catch { /* gone */ }
+            return;
+          }
           this.ports = { ...m.ports };
           for (const [n, port] of Object.entries(m.ports)) this.remember(n, port);
           this.everReady = true;
@@ -373,14 +396,23 @@ export class WslBridge {
   }
 
   /** What the Linux half is asked to listen on for `l`. */
-  private spec(l: { name: string; port: number }): { name: string; port: number; prefer?: number } {
-    const prefer = l.port ? undefined : this.boundBefore.get(l.name);
-    return prefer ? { name: l.name, port: l.port, prefer } : { name: l.name, port: l.port };
+  private spec(l: { name: string; port: number }, strict = false): { name: string; port: number; prefer?: number; strict?: boolean } {
+    const before = this.boundBefore.get(l.name);
+    return {
+      name: l.name,
+      port: l.port,
+      ...(!l.port && before ? { prefer: before } : {}),
+      ...(strict && before ? { strict: true } : {})
+    };
   }
 
   private remember(name: string, port: number | string): void {
-    const l = this.listeners.find((x) => x.name === name);
-    if (l && !l.port && typeof port === 'number') this.boundBefore.set(name, port);
+    const before = this.boundBefore.get(name);
+    if (before !== undefined && before !== port) {
+      this.log(`[wsl-bridge ${this.distro}] ${name} moved from port ${before} to ${port}: agents started before cannot reach it`);
+      try { this.onPortMoved?.(name, before, port); } catch { /* best-effort */ }
+    }
+    if (typeof port === 'number') this.boundBefore.set(name, port);
   }
 
   /** The bridge died (or never came up) after agents had used it: start it
@@ -394,6 +426,7 @@ export class WslBridge {
       this.relaunchTimer = null;
       if (this.stopped || this.ready || !this.keepAlive()) return;
       this.log(`[wsl-bridge ${this.distro}] relaunching (try ${this.relaunches})`);
+      this.relaunching = true;
       this.start().catch((e) => this.log(`[wsl-bridge ${this.distro}] relaunch failed: ${e instanceof Error ? e.message : String(e)}`));
     }, wait);
     this.relaunchTimer.unref?.();
