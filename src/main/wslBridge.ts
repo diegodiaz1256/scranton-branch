@@ -72,9 +72,98 @@ rl.on('close', () => process.exit(0));
 
 export interface BridgePorts { [name: string]: number | 'direct' | string }
 
+/** Tries after a failed connect to the Windows service, and the pause before
+ *  each (ms). Under load a named pipe can be busy, or briefly missing while
+ *  the hook server binds again; one failed connect used to close the agent's
+ *  connection at once, which its hook read as "the office did not answer". */
+export const OPEN_RETRY_MS = [200, 300, 400, 500];
+
+/**
+ * One bridged connection's Windows end. A connect that fails is tried again
+ * (OPEN_RETRY_MS) before the connection is given up; what the agent sends
+ * meanwhile is held and written once connected. Only a failure before
+ * connecting is retried: once data has flowed, a retry could replay it.
+ */
+export class TargetConn {
+  private sock: Socket | null = null;
+  private held: Buffer[] = [];
+  private connected = false;
+  private ending = false;
+  private closed = false;
+  private tries = 0;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(
+    private readonly dial: () => Socket,
+    private readonly on: { data: (d: Buffer) => void; close: () => void; failed?: () => void; connected?: () => void },
+    private readonly retryMs: readonly number[] = OPEN_RETRY_MS
+  ) { this.go(); }
+
+  private go(): void {
+    this.timer = null;
+    if (this.closed) return;
+    let s: Socket;
+    try { s = this.dial(); } catch { this.dialFailed(); return; }
+    this.sock = s;
+    s.on('connect', () => {
+      if (this.sock !== s) return;
+      this.connected = true;
+      this.on.connected?.();
+      for (const b of this.held) s.write(b);
+      this.held = [];
+      if (this.ending) s.end();
+    });
+    s.on('data', (d: Buffer) => { if (this.sock === s) this.on.data(d); });
+    s.on('error', () => {
+      if (this.sock !== s) return;
+      if (this.connected) { s.destroy(); return; }
+      this.sock = null; // its 'close' is no longer this connection's
+      s.destroy();
+      this.dialFailed();
+    });
+    s.on('close', () => { if (this.sock === s) this.finish(); });
+  }
+
+  private dialFailed(): void {
+    const wait = this.retryMs[this.tries++];
+    if (wait === undefined || this.closed) { this.on.failed?.(); this.finish(); return; }
+    this.timer = setTimeout(() => this.go(), wait);
+  }
+
+  private finish(): void {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+    this.held = [];
+    this.on.close();
+  }
+
+  write(b: Buffer): void {
+    if (this.closed) return;
+    if (this.connected && this.sock) this.sock.write(b);
+    else this.held.push(b);
+  }
+
+  /** The agent hung up: end once what it sent is written. */
+  end(): void {
+    if (this.closed) return;
+    this.ending = true;
+    if (this.connected && this.sock) this.sock.end();
+  }
+
+  /** The bridge is gone: drop the connection without reporting it. */
+  destroy(): void {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+    this.held = [];
+    this.sock?.destroy();
+  }
+}
+
 export class WslBridge {
   private proc: ChildProcess | null = null;
-  private socks = new Map<number, Socket>();
+  private socks = new Map<number, TargetConn>();
   private ready: Promise<BridgePorts> | null = null;
   /** Where each listener ended up inside WSL (from 'ready' and 'listening'). */
   private ports: BridgePorts = {};
@@ -214,11 +303,15 @@ export class WslBridge {
   private open(c: number, name: string): void {
     const l = this.listeners.find((x) => x.name === name);
     if (!l) { this.send({ t: 'x', c }); return; }
-    const s = 'path' in l.target ? connect(l.target.path) : connect(l.target.port, '127.0.0.1');
+    const target = l.target;
+    const s = new TargetConn(
+      () => ('path' in target ? connect(target.path) : connect(target.port, '127.0.0.1')),
+      {
+        data: (d) => this.send({ t: 'd', c, b: d.toString('base64') }),
+        close: () => { if (this.socks.delete(c)) this.send({ t: 'x', c }); }
+      }
+    );
     this.socks.set(c, s);
-    s.on('data', (d) => this.send({ t: 'd', c, b: d.toString('base64') }));
-    s.on('close', () => { if (this.socks.delete(c)) this.send({ t: 'x', c }); });
-    s.on('error', () => s.destroy());
   }
 
   stop(): void {
