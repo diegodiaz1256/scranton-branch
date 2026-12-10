@@ -127,6 +127,14 @@ export function linuxizeEnvValue(v: string, distro: string): string {
   return linuxizeText(v, distro);
 }
 
+/** Whole paths (dropped files) for an agent inside `distro`: each becomes its
+ *  Linux path, spaces and all; with no distro, or for another distro's files
+ *  (no Linux path here), the path is kept. Non-strings are dropped. */
+export function agentSidePaths(paths: unknown[], distro: string | null | undefined): string[] {
+  const list = paths.filter((p): p is string => typeof p === 'string' && p.length > 0);
+  return distro ? list.map((p) => toLinuxPath(p, distro) ?? p) : list;
+}
+
 /** Does this text name a Windows path linuxizeText would rewrite (a drive
  *  path or a WSL UNC path)? Cheap, for every write into a terminal. */
 export function hasWindowsPath(text: string): boolean {

@@ -7,7 +7,7 @@ import { ensureKilled, hardKillTree } from './procKill';
 import { expandTilde } from './fs';
 import { buildPtyEnv } from './ptyEnv';
 import { homedir } from 'node:os';
-import { agentWslPlace, linuxizeEnvValue, hasWindowsPath, linuxizeText, spillLongArgs, wslCommand } from './wsl';
+import { agentSidePaths, agentWslPlace, linuxizeEnvValue, hasWindowsPath, linuxizeText, spillLongArgs, wslCommand } from './wsl';
 import { spawnSize, type PtySize } from '../shared/ptySize';
 import { isRepaintEcho, repaintEchoUntil } from '../shared/ptyRepaint';
 import { appEnv } from '../shared/envName';
@@ -867,6 +867,13 @@ export class PtyManager {
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
     }
+  }
+
+  /** Files dropped on this agent's terminal, as the agent sees them: Linux
+   *  paths for an agent inside WSL, unchanged otherwise. The renderer escapes
+   *  them for the shell after this, so the translation sees plain paths. */
+  agentPaths(id: string, paths: string[]): string[] {
+    return agentSidePaths(paths, this.sessions.get(id)?.wslDistro);
   }
 
   write(id: string, data: string): { ok: boolean; error?: string } {

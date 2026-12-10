@@ -5117,6 +5117,12 @@ ipcMain.handle('pty:write', (_evt, id: string, data: string) => {
   if (typeof id !== 'string' || typeof data !== 'string') return { ok: false, error: 'invalid args' };
   return ptyManager.write(id, data);
 });
+// Files dropped on a terminal, as that agent sees them (Linux paths inside
+// WSL): translated before the renderer escapes them for the shell.
+ipcMain.handle('pty:agentPaths', (_evt, id: unknown, paths: unknown) => {
+  if (typeof id !== 'string' || !Array.isArray(paths)) return [];
+  return ptyManager.agentPaths(id, paths);
+});
 ipcMain.handle('pty:resize', (_evt, id: string, cols: number, rows: number) => {
   if (typeof id !== 'string' || typeof cols !== 'number' || typeof rows !== 'number') return { ok: false, error: 'invalid args' };
   return ptyManager.resize(id, cols, rows);

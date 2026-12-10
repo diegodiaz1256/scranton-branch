@@ -132,3 +132,20 @@ test('a bin found in a distro is trusted for a while, then asked again', async (
   await checkBinInDistro('ProbeE', 'qwen', gone.probe, now);
   assert.equal(gone.calls.length, 2);
 });
+
+test('files dropped on a WSL agent terminal arrive as Linux paths, before any shell escaping', () => {
+  const { agentSidePaths } = wsl;
+  assert.deepEqual(
+    agentSidePaths(['C:\\Users\\John Doe\\Desktop\\a.png', '\\\\wsl.localhost\\Ubuntu\\home\\u\\My Office\\b.txt'], 'Ubuntu'),
+    ['/mnt/c/Users/John Doe/Desktop/a.png', '/home/u/My Office/b.txt']
+  );
+  assert.deepEqual(agentSidePaths(['\\\\wsl.localhost\\Debian\\x'], 'Ubuntu'), ['\\\\wsl.localhost\\Debian\\x'], "another distro's file is kept");
+  assert.deepEqual(agentSidePaths(['C:\\a b.png', 7, ''], null), ['C:\\a b.png'], 'not a WSL agent: unchanged');
+});
+
+test('the terminal view asks main for agent paths before escaping a drop', () => {
+  const { readFileSync } = require('node:fs');
+  const { join } = require('node:path');
+  const view = readFileSync(join(__dirname, '..', 'src/renderer/src/components/PtyTerminalView.tsx'), 'utf8');
+  assert.match(view, /window\.cth\.ptyAgentPaths\(ptyId, raw\)[^]*?\.map\(escapeDroppedPath\)[^]*?window\.cth\.writePty\(/);
+});
