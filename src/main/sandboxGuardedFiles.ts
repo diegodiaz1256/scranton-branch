@@ -19,8 +19,9 @@
  * the ones seen failing in the field (the hive root's .mcp.json was the first,
  * hive.ts ensureHive). Add a name here when a log shows another one.
  */
-import { lstatSync, mkdirSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { isPlainFile, ownFolder, writeOwnFile } from './noFollowFs';
 
 export interface GuardedFile {
   /** Relative to the folder, `/`-separated. */
@@ -47,12 +48,16 @@ export function ensureGuardedFiles(dir: string, files: readonly GuardedFile[]): 
   const written: string[] = [];
   for (const f of files) {
     const file = join(dir, ...f.path.split('/'));
-    let size = -1;
-    try { size = statSync(file).size; } catch { /* missing */ }
-    if (size > 0) continue;
+    // Never through a link (an agent may write these folders): a plain file
+    // with content stays; a link, a hard link or an empty placeholder is
+    // replaced by our own, and a linked parent (.claude) by a real folder.
+    let keep = false;
+    try { const st = lstatSync(file); keep = isPlainFile(st) && st.size > 0; } catch { /* missing */ }
+    if (keep) continue;
     try {
-      mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(file, f.content, 'utf8');
+      const parent = dirname(file);
+      if (parent !== dir) ownFolder(parent);
+      writeOwnFile(file, f.content);
       written.push(f.path);
     } catch { /* next spawn */ }
   }
@@ -72,31 +77,6 @@ export function ensureGuardedFiles(dir: string, files: readonly GuardedFile[]): 
  */
 export const CODEX_HOME_FOREIGN: readonly string[] = ['AGENTS.md', 'AGENTS.override.md', 'prompts', 'skills', 'rules', 'hooks.json', '.env'];
 
-/**
- * Remove `p` without ever following a link: a link (a Windows junction
- * included) is unlinked, never emptied. Someone else's files could have put a
- * link where a folder of ours is wiped, pointing at the user's own folder.
- */
-export function removeNoFollow(p: string): void {
-  let st: ReturnType<typeof lstatSync>;
-  try { st = lstatSync(p); } catch { return; }
-  if (st.isSymbolicLink()) {
-    try { unlinkSync(p); } catch { rmdirSync(p); }
-    return;
-  }
-  rmSync(p, { recursive: true, force: true });
-}
-
-/** A folder of the office's own inside an agent's folder: a link left in its
- *  place is removed first, so nothing written into it lands elsewhere. */
-export function ownFolder(p: string): void {
-  try { if (lstatSync(p).isSymbolicLink()) removeNoFollow(p); } catch { /* missing */ }
-  mkdirSync(p, { recursive: true });
-}
-
-/** Write a file of the office's own: whatever was at `p` (a symlink or a hard
- *  link to someone's file included) is removed first, never written through. */
-export function writeOwnFile(p: string, content: string): void {
-  removeNoFollow(p);
-  writeFileSync(p, content, 'utf8');
-}
+/** One implementation of these, shared with the rest of main: noFollowFs.ts
+ *  (never follows a link, a junction or a hard link someone else left). */
+export { ownFolder, removeNoFollow, writeOwnFile } from './noFollowFs';

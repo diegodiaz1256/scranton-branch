@@ -1,5 +1,6 @@
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { appendOwnFile } from './noFollowFs';
 
 /**
  * The orchestrator's work log: one line per job it handed to a temp, and how it
@@ -75,12 +76,12 @@ export function workerExitNotice(workerId: string, exitCode: number | null | und
   };
 }
 
-/** Append one line to <agentDir>/worklog.md, creating it with a heading first. */
+/** Append one line to <agentDir>/worklog.md, creating it with a heading first.
+ *  The orchestrator can write its folder: a link or hard link left at
+ *  worklog.md (to ~/.bashrc, say) is replaced by a new log, never appended
+ *  through (noFollowFs.ts). */
 export function appendWorkLog(agentDir: string, owner: string, line: string): void {
   const p = join(agentDir, 'worklog.md');
-  if (!existsSync(p)) {
-    mkdirSync(agentDir, { recursive: true });
-    writeFileSync(p, `# Work log — ${owner}\n\n_Written by the app: one line per job handed to a temp, and how it ended._\n\n## Log\n\n`, 'utf8');
-  }
-  appendFileSync(p, `${line}\n`, 'utf8');
+  mkdirSync(agentDir, { recursive: true });
+  appendOwnFile(p, `${line}\n`, `# Work log — ${owner}\n\n_Written by the app: one line per job handed to a temp, and how it ended._\n\n## Log\n\n`);
 }

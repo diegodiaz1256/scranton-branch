@@ -183,6 +183,7 @@ import { makeSpawnGate } from './spawnGate';
 import { clearWorkerScratch } from './workerScratch';
 import { speak as speakAloud, stopSpeaking } from './speak';
 import { appendWorkLog, terminalTail, workerExitNotice, workLogLine, type WorkLogEntry } from './workLog';
+import { ownDirUnder, queueFiles, readOwnFile, readOwnFileAsync, removeNoFollow, renameInto, settleQueueFile, writeOwnFile } from './noFollowFs';
 import { WorkSwitchClearer } from './workSwitch';
 import { MailSteer } from './mailSteer';
 import { detectWorkSwitches } from '../shared/workSwitch';
@@ -1362,27 +1363,38 @@ async function sendToTeammate(to: string, subject: string, body: string, by: 'yo
   return res;
 }
 
+/** A request an agent dropped in one of its queues (team/, schedule/,
+ *  skills/, spawn-requests/…), parsed. Only a plain file of the queue's own is
+ *  read: a link or hard link there could point at the user's files
+ *  (noFollowFs.ts). Throws like JSON.parse on anything else. */
+function readQueueJson(fp: string): unknown {
+  const text = readOwnFile(fp);
+  if (text === null) throw new Error('not a plain file (a link or a hard link is not read)');
+  return JSON.parse(text) as unknown;
+}
+
+/** Drain helpers for those queues: the queue's folder is trusted only as a
+ *  real folder inside its parent (the agent's folder, or the hive root), and
+ *  a handled request moves to .done/.failed only inside it (settleQueueFile). */
+const queueNames = (dir: string): string[] => queueFiles(dir, dirname(dir));
+const settleRequest = (dir: string, f: string, sub: '.done' | '.failed'): void => settleQueueFile(dir, f, sub, dirname(dir));
+
 /** The orchestrator's outgoing team mail: one JSON file per message. */
 async function processTeamRequests(): Promise<void> {
   const dir = teamRequestsDir();
-  if (!dir || !existsSync(dir)) return;
-  let files: string[] = [];
-  try { files = readdirSync(dir).filter((f) => f.endsWith('.json')).sort(); } catch { return; }
+  if (!dir) return;
+  const files = queueNames(dir);
   for (const f of files) {
     const fp = join(dir, f);
     let result: { ok: boolean; error?: string };
     try {
-      const r = JSON.parse(readFileSync(fp, 'utf8')) as { to?: unknown; subject?: unknown; body?: unknown };
+      const r = readQueueJson(fp) as { to?: unknown; subject?: unknown; body?: unknown };
       if (typeof r.to !== 'string' || typeof r.body !== 'string' || !r.body.trim()) result = { ok: false, error: '"to" and "body" are required' };
       else result = await sendToTeammate(r.to, typeof r.subject === 'string' ? r.subject : '', r.body, 'agent');
     } catch (e) {
       result = { ok: false, error: `could not read ${f}: ${e instanceof Error ? e.message : String(e)}` };
     }
-    try {
-      const sub = join(dir, result.ok ? '.done' : '.failed');
-      mkdirSync(sub, { recursive: true });
-      renameSync(fp, join(sub, f));
-    } catch { try { unlinkSync(fp); } catch { /* never loop on it */ } }
+    settleRequest(dir, f, result.ok ? '.done' : '.failed'); // never loops on it
     if (!result.ok) {
       try { hive.send({ to: 'god', act: 'inform', subject: `[team] message not sent: ${f}`, body: result.error ?? 'unknown error' }, 'scheduler'); } catch { /* best-effort */ }
     }
@@ -1468,14 +1480,13 @@ function writeMissionsMirror(missions: unknown[]): void {
  *  orchestrator what happened (or why not). Pure logic in shared/missionRequests. */
 function processScheduleRequests(): void {
   const dir = scheduleRequestsDir();
-  if (!dir || !existsSync(dir)) return;
-  let files: string[] = [];
-  try { files = readdirSync(dir).filter((f) => f.endsWith('.json')).sort(); } catch { return; }
+  if (!dir) return;
+  const files = queueNames(dir);
   for (const f of files) {
     const fp = join(dir, f);
     let result: { ok: boolean; message: string; missions?: MissionLike[] };
     try {
-      const req = JSON.parse(readFileSync(fp, 'utf8')) as unknown;
+      const req = readQueueJson(fp);
       const reg = hive.registry();
       const agents = new Set<string>([reg.godId ?? 'god', ...Object.entries(reg.agents).filter(([, a]) => !a.archived).map(([id]) => id)]);
       result = applyMissionRequest((readConfig().missions ?? []) as unknown as MissionLike[], req, agents);
@@ -1487,11 +1498,7 @@ function processScheduleRequests(): void {
       syncMissions();
       try { liveWebContents()?.send('missions:updated'); } catch { /* window gone */ }
     }
-    try {
-      const sub = join(dir, result.ok ? '.done' : '.failed');
-      mkdirSync(sub, { recursive: true });
-      renameSync(fp, join(sub, f));
-    } catch { try { unlinkSync(fp); } catch { /* poison file must not loop */ } }
+    settleRequest(dir, f, result.ok ? '.done' : '.failed'); // a poison file must not loop
     try { hive.appendLog({ kind: 'schedule_request', file: f, ok: result.ok, message: result.message }); } catch { /* best-effort */ }
     try {
       hive.send({ to: 'god', act: 'inform', subject: `[automations ${result.ok ? 'updated' : 'request refused'}] ${f}`, body: result.message }, 'scheduler');
@@ -1519,7 +1526,7 @@ async function processSkillRequests(): Promise<void> {
   const policy = cleanSkillPolicy(readConfig().orchestratorSkills);
   const dir = join(root, 'agents', hive.registry().godId ?? 'god', 'skills');
   let files: string[] = [];
-  try { files = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.json')).sort() : []; } catch { files = []; }
+  files = queueNames(dir);
   // The catalog the orchestrator searches: refreshed when it is asked for
   // (a request) and at most every hour otherwise. loadCatalog serves a day-old
   // cache, so this rarely touches the network.
@@ -1533,7 +1540,7 @@ async function processSkillRequests(): Promise<void> {
     let message: string;
     let ok = false;
     try {
-      const req = JSON.parse(readFileSync(fp, 'utf8')) as unknown;
+      const req = readQueueJson(fp);
       const reg = hive.registry();
       const agents = new Set<string>(Object.entries(reg.agents).filter(([, a]) => !a.archived).map(([id]) => id));
       const plan = planSkillRequest(req, { state: hive.officeSkills(), catalog: catalog.skills, policy, agents });
@@ -1554,11 +1561,7 @@ async function processSkillRequests(): Promise<void> {
     } catch (e) {
       message = `Could not apply ${f}: ${e instanceof Error ? e.message : String(e)}`;
     }
-    try {
-      const sub = join(dir, ok ? '.done' : '.failed');
-      mkdirSync(sub, { recursive: true });
-      renameSync(fp, join(sub, f));
-    } catch { try { unlinkSync(fp); } catch { /* poison file must not loop */ } }
+    settleRequest(dir, f, ok ? '.done' : '.failed'); // a poison file must not loop
     try { hive.appendLog({ kind: 'skill_request', file: f, ok, message }); } catch { /* best-effort */ }
     try { hive.send({ to: 'god', act: 'inform', subject: `[skills ${ok ? 'updated' : 'request refused'}] ${f}`, body: message }, 'scheduler'); } catch { /* best-effort */ }
   }
@@ -5208,12 +5211,13 @@ async function spawnAgentCoreRun(opts: AgentSpawnOptions, owner: Electron.WebCon
     const pinFile = hive.root() ? join(hive.root()!, 'agents', opts.hive.id, 'engine-model.json') : null;
     let pinned: string | undefined;
     if (pinFile) {
-      try { const j = JSON.parse(readFileSync(pinFile, 'utf8')) as { model?: unknown }; if (typeof j.model === 'string') pinned = j.model; } catch { /* none yet */ }
-      if (argModel && argModel !== pinned) { try { mkdirSync(dirname(pinFile), { recursive: true }); writeFileSync(pinFile, JSON.stringify({ model: argModel }), 'utf8'); } catch { /* best-effort */ } }
+      // In the agent's own folder: never read or written through a link.
+      try { const j = JSON.parse(readOwnFile(pinFile) ?? '') as { model?: unknown }; if (typeof j.model === 'string') pinned = j.model; } catch { /* none yet */ }
+      if (argModel && argModel !== pinned) { try { mkdirSync(dirname(pinFile), { recursive: true }); writeOwnFile(pinFile, JSON.stringify({ model: argModel })); } catch { /* best-effort */ } }
     }
     const piDirEarly = provider === 'pi' ? opts.env?.PI_CODING_AGENT_DIR : undefined;
     let piDefaultProvider: string | undefined;
-    if (piDirEarly) { try { const j = JSON.parse(readFileSync(join(piDirEarly, 'settings.json'), 'utf8')) as { defaultProvider?: unknown }; if (typeof j.defaultProvider === 'string') piDefaultProvider = j.defaultProvider; } catch { /* none */ } }
+    if (piDirEarly) { try { const j = JSON.parse(readOwnFile(join(piDirEarly, 'settings.json')) ?? '') as { defaultProvider?: unknown }; if (typeof j.defaultProvider === 'string') piDefaultProvider = j.defaultProvider; } catch { /* none */ } }
     const eff = effectiveModel(argModel, pinned, piDefaultProvider);
     if (!argModel && eff.model) opts.args = ['--model', eff.model, ...(opts.args ?? [])];
     const modelSlug = eff.model ?? '';
@@ -6568,11 +6572,18 @@ ipcMain.handle('critical:decide', (_evt, itemId: unknown, decision: unknown) => 
     } else {
       const root = hive.root();
       if (!root) return { ok: false, error: 'no office' };
-      const research = join(root, DELIVERABLES_DIR);
-      mkdirSync(research, { recursive: true });
-      let target = join(research, item.file!);
-      for (let i = 2; existsSync(target); i++) target = join(research, item.file!.replace(/(\.[^.]*)?$/, `-${i}$1`));
-      writeFileSync(target, out.deliver.text, 'utf8');
+      // research/ is written by every agent: its folders are made real ones
+      // inside it (a link there is replaced), a name taken by anything (a
+      // dangling link too, which existsSync misses) is not reused, and the
+      // file is written without following a link (noFollowFs.ts).
+      const parts = item.file!.split(/[\\/]+/).filter(Boolean);
+      const name = parts.pop() ?? 'file';
+      let folder: string;
+      try { folder = ownDirUnder(root, DELIVERABLES_DIR, ...parts); } catch { return { ok: false, error: 'the file is not inside research/' }; }
+      const taken = (p: string): boolean => { try { lstatSync(p); return true; } catch { return false; } };
+      let target = join(folder, name);
+      for (let i = 2; taken(target); i++) target = join(folder, name.replace(/(\.[^.]*)?$/, `-${i}$1`));
+      writeOwnFile(target, out.deliver.text);
       queueDeliverableCommit(item.from, root, [target]);
     }
   } else if (out.bounce) {
@@ -6797,6 +6808,9 @@ ipcMain.handle('deliverables:list', async () => {
   const toHost = (p: string): string => (wsl ? fromLinuxPath(p, wsl.distro, () => distroHomeUnc(wsl.distro)) : p);
   const { stat } = await import('node:fs/promises');
   const dir = join(root, DELIVERABLES_DIR);
+  // Files a CLI would load as the god's instructions (a nested CLAUDE.md,
+  // .claude/skills…) come out of research/ and lists/ (contextSweep.ts).
+  void hive.sweepContext();
   const started = Date.now();
   const { files, total, truncated } = await scanResearch(dir, wsl);
   const scanMs = Date.now() - started;
@@ -7040,9 +7054,9 @@ ipcMain.handle('lists:save', async (_evt, list: unknown) => {
   const dir = listsDir();
   const l = list as PersonalList;
   if (!dir || !l || !validSlug(l.slug) || typeof l.title !== 'string' || !Array.isArray(l.sections)) return { ok: false, error: 'invalid list' };
-  const { mkdir, writeFile } = await import('node:fs/promises');
-  await mkdir(dir, { recursive: true });
-  await writeFile(join(dir, `${l.slug}.md`), formatList(l), 'utf8');
+  // lists/ is written by agents too: a link in place of it or of the file
+  // is replaced, never written through.
+  try { writeOwnFile(join(ownDirUnder(dirname(dir), basename(dir)), `${l.slug}.md`), formatList(l)); } catch (e) { return { ok: false, error: String(e) }; }
   return { ok: true };
 });
 ipcMain.handle('lists:remove', async (_evt, slug: unknown) => {
@@ -7063,14 +7077,17 @@ ipcMain.handle('hive:memoryCorpus', async () => {
   const home = readConfig().harnessHome ?? '';
   await Promise.all(Object.values(reg.agents ?? {}).map(async (a) => {
     try {
-      const text = await readFile(join(root, 'agents', a.id, 'memory.md'), 'utf8');
+      // Agent-written files: a link (to a key, a credentials file) is not read.
+      const text = await readOwnFileAsync(join(root, 'agents', a.id, 'memory.md'));
+      if (text === null) throw new Error('no memory');
       const project = await memoryProjectOf(a.cwd, home);
       out.push({ id: `agent:${a.id}`, kind: 'agent', label: a.name, agentId: a.id, project, projectType: hive.projectTypeOf(a.cwd), text: text.slice(0, PER_FILE) });
     } catch { /* no memory yet */ }
     // The orchestrator's work log (main/workLog.ts), written by the app.
     if (a.id === (reg.godId ?? 'god')) {
       try {
-        const log = await readFile(join(root, 'agents', a.id, 'worklog.md'), 'utf8');
+        const log = await readOwnFileAsync(join(root, 'agents', a.id, 'worklog.md'));
+        if (log === null) throw new Error('no work log');
         out.push({ id: `agent:${a.id}:worklog`, kind: 'agent', label: a.name, agentId: a.id, project: await memoryProjectOf(a.cwd, home), projectType: hive.projectTypeOf(a.cwd), text: log.slice(-PER_FILE) });
       } catch { /* no work handed out yet */ }
     }
@@ -7079,7 +7096,8 @@ ipcMain.handle('hive:memoryCorpus', async () => {
     const files = (await readdir(join(root, 'research'))).filter((f) => /\.(md|txt)$/i.test(f)).slice(0, 40);
     await Promise.all(files.map(async (f) => {
       try {
-        const text = await readFile(join(root, 'research', f), 'utf8');
+        const text = await readOwnFileAsync(join(root, 'research', f));
+        if (text === null) return;
         out.push({ id: `doc:research/${f}`, kind: 'doc', label: f, project: 'office', projectType: hive.projectTypeOf(readConfig().harnessHome ?? undefined), text: text.slice(0, PER_FILE) });
       } catch { /* gone */ }
     }));
@@ -8560,15 +8578,14 @@ let spawnAsking = false;
 async function askToSpawnPending(): Promise<void> {
   if (spawnAsking) return;
   const queue = spawnRequestsDir();
-  if (!queue || !existsSync(queue)) return;
-  let files: string[] = [];
-  try { files = readdirSync(queue).filter((f) => f.endsWith('.json')).sort(); } catch { return; }
+  if (!queue) return;
+  const files = queueNames(queue);
   const next = files.find((f) => !spawnAsked.has(f));
   if (!next) return;
   spawnAsked.add(next);
   const filePath = join(queue, next);
   let req: SpawnRequest = {};
-  try { req = JSON.parse(readFileSync(filePath, 'utf8')) as SpawnRequest; } catch { return; }
+  try { req = readQueueJson(filePath) as SpawnRequest; } catch { return; }
   const reg = hive.registry();
   const who = resolveGodName(reg.agents[reg.godId ?? 'god']?.name);
   const name = typeof req.name === 'string' && req.name.trim() ? req.name.trim() : basename(next, '.json');
@@ -8607,12 +8624,15 @@ function archiveRequest(filePath: string, sub: '.done' | '.failed', queueDir?: s
   const queue = queueDir ?? spawnRequestsDir();
   try {
     if (!queue) throw new Error('no hive root');
-    const dir = join(queue, sub);
-    mkdirSync(dir, { recursive: true });
-    renameSync(filePath, join(dir, basename(filePath)));
+    // Only into the queue's own .done/.failed (a link left there is replaced,
+    // never followed): the queue is in a folder an agent writes.
+    const base = dirname(queue);
+    const dir = ownDirUnder(base, basename(queue), sub);
+    if (!renameInto(filePath, dir, basename(filePath), base)) throw new Error(`${dir} is not the queue's own folder`);
   } catch (e) {
-    // Last resort: delete it so a poison file can't loop forever.
-    try { unlinkSync(filePath); } catch { /* noop */ }
+    // Last resort: delete it (the name, never through a link) so a poison
+    // file can't loop forever.
+    try { removeNoFollow(filePath); } catch { /* noop */ }
     console.error('[worker] archiveRequest failed:', e);
   }
 }
@@ -8633,22 +8653,17 @@ function archiveRequestsDir(): string | null {
  *  teardown. `requester` unset is the orchestrator and the hive's
  *  archive-requests/; an agent's own requests are in its own folder. */
 function processArchiveRequests(dir = archiveRequestsDir(), requester?: string): void {
-  if (!dir || !existsSync(dir)) return;
-  let files: string[] = [];
-  try { files = readdirSync(dir).filter((f) => f.endsWith('.json')).sort(); } catch { return; }
+  if (!dir) return;
+  const files = queueNames(dir);
   for (const f of files) {
     const fp = join(dir, f);
     let id = '';
     try {
-      const raw = JSON.parse(readFileSync(fp, 'utf8')) as { id?: unknown };
+      const raw = readQueueJson(fp) as { id?: unknown };
       id = typeof raw.id === 'string' ? raw.id.trim() : '';
     } catch { /* unparseable → refused below as missing id */ }
     const problem = hive.enabled() ? archiveRequestProblem(hive.registry(), id, requester) : 'no hive is open';
-    const sub = problem ? '.failed' : '.done';
-    try {
-      mkdirSync(join(dir, sub), { recursive: true });
-      renameSync(fp, join(dir, sub, f));
-    } catch { try { unlinkSync(fp); } catch { /* noop */ } }
+    settleRequest(dir, f, problem ? '.failed' : '.done');
     if (problem) {
       informOwner(requester, `[archive request refused] ${id || f}`, `archive-requests/${f} was refused: ${problem}.`);
       continue;
@@ -8696,14 +8711,12 @@ async function processAgentTempRequests(): Promise<void> {
     // The folders exist once the human gives the agent temps, so its first
     // request does not fail on a missing directory.
     if (quota > 0 && !a.temp) {
-      for (const d of [queue, join(base, 'archive-requests')]) {
-        if (!existsSync(d)) { try { mkdirSync(d, { recursive: true }); } catch { /* best-effort */ } }
+      for (const d of ['spawn-requests', 'archive-requests']) {
+        try { ownDirUnder(base, d); } catch { /* best-effort */ }
       }
     }
     processArchiveRequests(join(base, 'archive-requests'), id);
-    if (!existsSync(queue)) continue;
-    let files: string[] = [];
-    try { files = readdirSync(queue).filter((f) => f.endsWith('.json')).sort(); } catch { continue; }
+    const files = queueNames(queue);
     for (const f of files) {
       const mine = [...liveWorkers.values()].filter((w) => w.parent === id && !w.releasing).length;
       const problem = agentTempProblem(
@@ -8751,8 +8764,8 @@ async function hireTempForTrigger(answer: Answerer, job: { objective: string; na
   const dir = join(queue, 'trigger');
   const file = join(dir, `${id}.json`);
   try {
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(file, JSON.stringify({ id, objective: job.objective, ...(cwd ? { cwd } : {}), ...(job.name ? { name: job.name.slice(0, 40) } : {}), ...(job.slack ? { slack: job.slack } : {}) }, null, 2), 'utf8');
+    ownDirUnder(dirname(queue), basename(queue), 'trigger');
+    writeOwnFile(file, JSON.stringify({ id, objective: job.objective, ...(cwd ? { cwd } : {}), ...(job.name ? { name: job.name.slice(0, 40) } : {}), ...(job.slack ? { slack: job.slack } : {}) }, null, 2));
   } catch (e) {
     console.error('[worker] could not write a trigger temp request:', e);
     return false;
@@ -8860,7 +8873,7 @@ async function processSpawnRequest(filePath: string, ctx: SpawnCtx = {}): Promis
   const queueDir = ctx.queueDir;
   let raw: SpawnRequest;
   try {
-    raw = JSON.parse(readFileSync(filePath, 'utf8')) as SpawnRequest;
+    raw = readQueueJson(filePath) as SpawnRequest;
   } catch (e) {
     console.error('[worker] unparseable spawn-request:', filePath, e);
     informOwner(owner, '[worker spawn rejected] unparseable request', `Could not parse spawn-request ${basename(filePath)} — ${String(e)}`);
@@ -9298,7 +9311,7 @@ async function ephemeralWorkerTick(): Promise<void> {
     if (!dir) void askToSpawnPending();
     if (dir && existsSync(dir)) {
       let files: string[] = [];
-      try { files = readdirSync(dir).filter(f => f.endsWith('.json')).sort(); } catch { /* dir vanished */ }
+      files = queueNames(dir); // plain files of the queue's own (noFollowFs.ts)
       for (const f of files) {
         if (liveWorkers.size >= maxWorkers) break;
         await processSpawnRequest(join(dir, f));

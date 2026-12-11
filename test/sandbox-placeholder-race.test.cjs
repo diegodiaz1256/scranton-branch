@@ -119,6 +119,17 @@ test('ensureGuardedFiles writes valid files where missing or empty, keeps real o
   assert.ok(!fs.existsSync(path.join(dir, 'nope')));
 });
 
+test('ensureGuardedFiles never writes through a link an agent left', (t) => {
+  const dir = tmp(t);
+  const elsewhere = tmp(t);
+  // A junction needs no privilege on Windows; a symlink elsewhere.
+  try { fs.symlinkSync(elsewhere, path.join(dir, '.claude'), 'junction'); } catch { t.skip('no links here'); return; }
+  assert.deepEqual(ensureGuardedFiles(dir, OFFICE_GUARDED_FILES), ['.mcp.json', '.claude/launch.json']);
+  assert.equal(fs.lstatSync(path.join(dir, '.claude')).isDirectory(), true, 'a real folder of our own');
+  assert.equal(fs.lstatSync(path.join(dir, '.claude')).isSymbolicLink(), false);
+  assert.deepEqual(fs.readdirSync(elsewhere), [], 'nothing landed where the link pointed');
+});
+
 test('shared folders get them at spawn: hive root and palace, never a project or a worktree', (t) => {
   const { home, root, project, h } = office(t);
   const palace = path.join(home, 'palace');
