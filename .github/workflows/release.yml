@@ -142,7 +142,8 @@ jobs:
           t="$(cygpath -u "$RUNNER_TEMP")"
           curl -fsSL --retry 3 -o "$t/nsis.zip" "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip"
           echo "c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1  $t/nsis.zip" | sha256sum -c -
-          unzip -q "$t/nsis.zip" -d "$t"
+          # 7z, not unzip: the windows-2022 image's Git Bash no longer ships unzip.
+          7z x -y -o"$t" "$t/nsis.zip" > /dev/null
           curl -fsSL --retry 3 -o "$t/eb-nsis.7z" "https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis-3.0.4.1/nsis-3.0.4.1.7z"
           echo "9877df902530f96357d13a7a31ae2b9df67f48b11ffc9a1700a7c961574ec5fa  $t/eb-nsis.7z" | sha256sum -c -
           7z e -y -o"$t/nsis-3.11" "$t/eb-nsis.7z" elevate.exe > /dev/null
