@@ -196,19 +196,35 @@ export class MemoryManager {
   }
 
   /** Where `mempalace` resolves inside `distro` (login shell + node managers,
-   *  like the agents get), or null. */
+   *  like the agents get), or null. Memory status is polled every few
+   *  seconds: only the first look blocks (a sync wsl.exe froze the UI for
+   *  ~0.2 s, or 30 s with WSL hung, on every poll while mempalace was
+   *  missing). After that the last answer is returned at once and, once
+   *  stale, looked up again in the background. */
   private wslBin(distro: string): string | null {
     const c = this.wslBinCache;
     const now = Date.now();
-    if (c && c.distro === distro && now - c.at < (c.bin ? 300_000 : 5_000)) return c.bin;
+    if (c && c.distro === distro) {
+      if (now - c.at >= (c.bin ? 300_000 : 30_000) && !this.wslBinRefresh) {
+        this.wslBinRefresh = this.wslProbeAsync(distro)
+          .then((p) => (p.startsWith('/') ? p : null), () => c.bin)
+          .then((bin) => { if (this.wslBinCache?.distro === distro) this.wslBinCache = { distro, bin, at: Date.now() }; })
+          .finally(() => { this.wslBinRefresh = null; });
+      }
+      return c.bin;
+    }
     let bin: string | null = null;
     try {
-      const p = runInDistro(distro, 'sh', ['-c', 'command -v mempalace']);
+      const p = this.wslProbe(distro);
       if (p.startsWith('/')) bin = p;
     } catch { /* not installed, or WSL did not answer */ }
     this.wslBinCache = { distro, bin, at: now };
     return bin;
   }
+  private wslBinRefresh: Promise<void> | null = null;
+  /** How wslBin asks the distro (replaced in tests). */
+  wslProbe = (distro: string): string => runInDistro(distro, 'sh', ['-c', 'command -v mempalace']);
+  wslProbeAsync = (distro: string): Promise<string> => runInDistroAsync(distro, 'sh', ['-c', 'command -v mempalace']);
 
   /** Resolve the mempalace CLI against the user's PATH + common uv/pip spots
    *  (inside the distro for a WSL floor). */
@@ -288,7 +304,7 @@ export class MemoryManager {
   }
 
   /** Force re-resolution (e.g. after the user installs mempalace). */
-  resetBinCache(): void { this.binCache = undefined; }
+  resetBinCache(): void { this.binCache = undefined; this.wslBinCache = null; }
   private binCheckedAt = 0;
 
   available(): boolean { return this.bin() !== null; }
@@ -420,14 +436,16 @@ export class MemoryManager {
     const bin = this.bin();
     if (!bin) return Promise.resolve({ ok: false, error: 'mempalace is not installed' });
     const w = this.wsl();
-    const run = new Promise<{ ok: boolean; error?: string }>((resolve) => {
+    // Async: preparing the folder inside WSL is a wsl.exe call, which a sync
+    // call made the whole UI wait for.
+    const run = new Promise<{ ok: boolean; error?: string }>((resolve) => { void (async () => {
       let work: string;
       let cleanup: () => void;
       try {
         if (w) {
-          work = runInDistro(w.distro, 'sh', ['-c', 'd=$(mktemp -d) && mkdir -p "$d/notes" && echo "Scranton Branch downloads the memory model by filing this note. Pam reviewed the checkout page, Jim fixed the order history, and Michael merged both branches after the tests passed." > "$d/notes/note.md" && echo "$d"']);
+          work = await runInDistroAsync(w.distro, 'sh', ['-c', 'd=$(mktemp -d) && mkdir -p "$d/notes" && echo "Scranton Branch downloads the memory model by filing this note. Pam reviewed the checkout page, Jim fixed the order history, and Michael merged both branches after the tests passed." > "$d/notes/note.md" && echo "$d"']);
           if (!work.startsWith('/')) throw new Error('could not prepare a folder in ' + w.distro);
-          cleanup = () => { try { runInDistro(w.distro, 'rm', ['-rf', work]); } catch { /* best effort */ } };
+          cleanup = () => { runInDistroAsync(w.distro, 'rm', ['-rf', work]).catch(() => { /* best effort */ }); };
         } else {
           work = mkdtempSync(join(tmpdir(), 'sb-model-'));
           mkdirSync(join(work, 'notes'));
@@ -488,7 +506,7 @@ export class MemoryManager {
           done({ ok: false, error: last || `the download did not finish (exit ${code})` });
         });
       });
-    });
+    })(); });
     this.downloadRun = run.finally(() => { this.downloadRun = null; });
     return this.downloadRun;
   }

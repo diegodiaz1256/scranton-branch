@@ -20,7 +20,7 @@
  */
 import { messageBody } from '../shared/messageBody';
 import { mkdir as mkdirAsync, readdir as readdirAsync, readFile as readFileAsync, stat as statAsync, writeFile as writeFileAsync } from 'node:fs/promises';
-import { gitInvocation, linuxizeText, parseWslPath, runInDistro, runInDistroAsync, toWslUnc, type WslLocation, distroHome, distroHomeUnc } from './wsl';
+import { gitInvocation, linuxizeText, parseWslPath, runInDistroAsync, runInDistroDirect, toWslUnc, type WslLocation, distroHome, distroHomeUnc } from './wsl';
 import {
   existsSync, mkdirSync, readFileSync, writeFileSync, renameSync,
   readdirSync, statSync, lstatSync, realpathSync, rmSync, appendFileSync,
@@ -963,7 +963,8 @@ export class HiveManager {
     const t = w ? parseWslPath(target) : null;
     const l = w ? parseWslPath(link) : null;
     if (w && t && l && t.distro.toLowerCase() === w.distro.toLowerCase() && l.distro.toLowerCase() === w.distro.toLowerCase()) {
-      runInDistro(w.distro, 'ln', ['-s', '--', t.linuxPath, l.linuxPath]);
+      // ln needs no login shell (runInDistroDirect: ~half the main-process wait).
+      runInDistroDirect(w.distro, 'ln', ['-s', '--', t.linuxPath, l.linuxPath]);
       return;
     }
     symlinkSync(target, link, dir ? (process.platform === 'win32' ? 'junction' : 'dir') : undefined);
