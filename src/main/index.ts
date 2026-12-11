@@ -142,7 +142,7 @@ import { buildWorkerLaunch, workerRequestProblem } from './workerLaunch';
 import { tokenizeCommand } from '../shared/commandLine';
 import { ControlRegistry } from './control';
 import { WorkerWakeWatchdog, WORKER_WAKE_REPORT_MS, activityEvidenceAt, type WorkerWakeFacts } from './workerWake';
-import { inboxNudgeText } from '../shared/hiveNudge';
+import { inboxNudgeText, type NudgeMail } from '../shared/hiveNudge';
 import { pastePayload, preEnterDelayMs } from '../shared/ptySubmit';
 import { resolveGodName } from '../shared/godIdentity';
 import { collectHireManifests, fetchHireManifest, readHireManifestFiles, restoreOfferedHire } from './hire';
@@ -183,6 +183,7 @@ import { clearWorkerScratch } from './workerScratch';
 import { speak as speakAloud, stopSpeaking } from './speak';
 import { appendWorkLog, terminalTail, workerExitNotice, workLogLine, type WorkLogEntry } from './workLog';
 import { WorkSwitchClearer } from './workSwitch';
+import { MailSteer } from './mailSteer';
 import { detectWorkSwitches } from '../shared/workSwitch';
 import { clearCommandForProvider } from '../shared/providerAutomation';
 import { latestDone, archiveRequestProblem, legacyTemps, tempRevival, restartedTempOrder, argsResume, hasUnreadOrder } from './tempWorkers';
@@ -467,6 +468,9 @@ function standingGoalFromRoster(agentId: string): string | null {
 // background window can't leave a worker parked on an unread inbox forever).
 // HookServer feeds it the hook stream so a permission/HITL prompt blocks nudges.
 const workerWake = new WorkerWakeWatchdog();
+// Mail that lands while an agent is mid-turn reaches it as one coalesced steer
+// note at its next tool call (mailSteer.ts); idle agents get the inbox nudge.
+const mailSteer = new MailSteer(control);
 // HookServer needs BOTH: Oscar's control registry (HITL pause/gate/steer/halt via
 // hook returns) AND Jim's breaker (feed recordToolUse on each PostToolUse).
 const hookServer = new HookServer(
@@ -476,7 +480,10 @@ const hookServer = new HookServer(
   control,
   breaker,
   standingGoalFromRoster,
-  (agentId, event, message) => workerWake.noteHook(agentId, event, message)
+  (agentId, event, message, source) => {
+    workerWake.noteHook(agentId, event, message);
+    mailSteer.noteHook(agentId, event, source);
+  }
 );
 // Subagents agents start (Task/Agent tool), for Temps.
 hookServer.onSubagentsChanged = () => { try { liveWebContents()?.send('subagents:changed', hookServer.subagents.list()); } catch { /* window gone */ } };
@@ -2479,7 +2486,7 @@ async function buildAndWriteFleetSnapshot(): Promise<void> {
     const hiveRoot = hive.root();
     if (hiveRoot) void costTotals.refresh(join(hiveRoot, 'cost-ledger.jsonl'));
     const live = Object.entries(reg.agents).filter(([, a]) => !a.archived);
-    const backlogs = await Promise.all(live.map(([id]) => hive.inboxBacklogAsync(id)));
+    const backlogs = await Promise.all(live.map(([id]) => hive.inboxStatsAsync(id)));
     const agents = live
       .map(([id, a], i) => {
         const spans = snap.spans[id] ?? [];
@@ -2503,7 +2510,9 @@ async function buildAndWriteFleetSnapshot(): Promise<void> {
           isGod: !!a.isGod,
           breaker: breaker.levelFor(id),
           ...fu,
-          inboxBacklog: backlogs[i],
+          inboxBacklog: backlogs[i].count,
+          // When the oldest unread message arrived (ISO), null when none.
+          inboxUnreadSince: backlogs[i].oldestMs === null ? null : new Date(backlogs[i].oldestMs as number).toISOString(),
           onHold: !!a.onHold
         };
       });
@@ -3566,6 +3575,10 @@ const workSwitch = new WorkSwitchClearer({
       .filter((x): x is { n: string; m: number } => !!x && x.m >= since)
       .sort((a, b) => b.m - a.m)
       .map((x) => hive.forAgent(join(dir, x.n)));
+  },
+  // Message ids sort in send order, so the names do too.
+  pendingInbox: (id) => {
+    try { return readdirSync(join(hive.agentFolder(id), 'inbox')).filter((n) => n.endsWith('.json')).sort(); } catch { return null; }
   },
   enqueue: (agentId, text) => { try { liveWebContents()?.send('workSwitch:queue', { agentId, text, op: 'enqueue' }); } catch { /* window gone */ } },
   withdraw: (agentId, text) => { try { liveWebContents()?.send('workSwitch:queue', { agentId, text, op: 'withdraw' }); } catch { /* window gone */ } },
@@ -7653,7 +7666,10 @@ const closingTime = new ClosingTimeController(
   // at their next hook boundary instead of waiting for a Stop.
   control
 );
-hive.setRoutedObserver((msg, targets) => closingTime.onRouted(msg, targets));
+hive.setRoutedObserver((msg, targets, delivered) => {
+  closingTime.onRouted(msg, targets);
+  mailSteer.onDelivered(msg, delivered);
+});
 ipcMain.handle('app:startClosingTime', () => closingTime.start());
 ipcMain.handle('app:cancelClosingTime', () => closingTime.cancel());
 
@@ -9582,7 +9598,7 @@ let hookHealthTimer: ReturnType<typeof setInterval> | null = null;
  *  bytes and timing as the renderer's submitToPty, shared/ptySubmit.ts: an Enter
  *  that reaches the CLI in the same read as raw text lands inside the input box
  *  and never submits). Best-effort + never throws. */
-function nudgeWorker(ptyId: string, provider: AgentProvider, ids: string[] = []): void {
+function nudgeWorker(ptyId: string, provider: AgentProvider, ids: ReadonlyArray<string | NudgeMail> = []): void {
   // Same text the renderer queues (#187's inboxNudgeText), so the two wake paths
   // produce byte-identical nudges: the queue's one-pending rule recognises either
   // via isInboxNudge, and a watchdog nudge names its ids so the agent can still
@@ -9658,7 +9674,7 @@ function runWorkerWakeBeat(): void {
     // Re-read at delivery time, not from the facts snapshot: the agent may have
     // drained the mail during the beat, and a nudge naming ids it already filed
     // is the exact staleness #187 exists to stop.
-    const ids = hive.inbox(agentId).map((m) => m.id).filter(Boolean);
+    const ids = hive.inbox(agentId).filter((m) => !!m.id);
     if (!ids.length) { console.log(`[worker-wake] ${agentId} drained before delivery, skipping`); continue; }
     // The card may have moved with this very mail: the board is read again now,
     // and a switch about to clear the session takes this nudge's place.

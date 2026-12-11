@@ -65,8 +65,25 @@ export function acceptsBracketedPaste(provider: AgentProvider): boolean {
  *  paste), and a CLI opens its command menu on a typed "/", which a pasted one
  *  may not do. */
 export function pastePayload(text: string, provider: AgentProvider): string {
+  text = stripTerminalControls(text);
   const bracket = text.includes('\n') || (acceptsBracketedPaste(provider) && !text.startsWith('/'));
   return bracket ? `\x1b[200~${text}\x1b[201~` : text;
+}
+
+/** Control characters a typed message must never carry: C0 except tab, LF and
+ *  CR, DEL, C1, and the bidi overrides/isolates that make text read other than
+ *  it runs. */
+const TERMINAL_CONTROLS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f‪-‮⁦-⁩]/g;
+
+/**
+ * `text` without terminal control characters. Text the app types into a PTY
+ * can carry what another agent wrote (an inbox nudge names subjects, a terminal
+ * handoff carries a body): an ESC[201~ in it would end the bracketed paste
+ * early, a Ctrl-C would kill the CLI, a Ctrl-U plus "/cmd" plus our Enter would
+ * run a slash command. Tab, line feed and carriage return stay: they are text.
+ */
+export function stripTerminalControls(text: string): string {
+  return text.replace(TERMINAL_CONTROLS, '');
 }
 
 /** How long to wait between typing `text` into a TUI and pressing Enter. */
@@ -82,6 +99,13 @@ export function submitProbe(text: string, max = 24): string {
   return first.replace(/\s+/g, ' ').trim().slice(0, max).trim();
 }
 
+/** How many rows above the cursor the input area may span. The inbox nudge
+ *  lists up to 12 messages and the precedence rules, so on a narrow terminal it
+ *  wraps to 20-40 rows; read fewer and its first line (the probe) is above the
+ *  window, so a stuck nudge reads as sent. The box's frame row still ends the
+ *  read early. */
+export const INPUT_AREA_MAX_ROWS = 64;
+
 /** A row that is only a TUI's box drawing (or blank): the edge of its input box. */
 function isFrameRow(row: string): boolean {
   return /^[\s─-╿▀-▟]*$/.test(row);
@@ -94,7 +118,7 @@ function isFrameRow(row: string): boolean {
  * box, and draw the box with a frame row above it, so this stops before the
  * transcript — where a message that WAS submitted is echoed back.
  */
-export function inputAreaText(rows: readonly string[], cursorRow: number, maxRows = 16): string {
+export function inputAreaText(rows: readonly string[], cursorRow: number, maxRows = INPUT_AREA_MAX_ROWS): string {
   const out: string[] = [];
   for (let y = cursorRow; y >= 0 && y > cursorRow - maxRows; y--) {
     const row = rows[y] ?? '';
@@ -183,6 +207,8 @@ export async function submitAndVerify(
 ): Promise<SubmitVerdict> {
   const now = io.now ?? Date.now;
   const typedAt = now();
+  // What is actually typed, so the probe looks for that on the prompt.
+  text = stripTerminalControls(text);
   await io.write(pastePayload(text, provider));
   await io.sleep(preEnterDelayMs(text));
   await io.write('\r');

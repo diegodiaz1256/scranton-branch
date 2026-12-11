@@ -4,7 +4,7 @@
  * Lives under `<harnessHome>/hive/` as a single git repo that ONLY this main
  * process commits to (agents never call git — they just write files). See
  * HIVE.md for the full design. Responsibilities:
- *   - per-agent workspace (identity.md, memory.md, inbox/, outbox/, cursor.json)
+ *   - per-agent workspace (identity.md, memory.md, inbox/, outbox/)
  *   - hive identity (registry.json: id/role/cwd/session — what agents read),
  *     separate from the UI floor roster (`<harnessHome>/roster.json`)
  *   - shared blackboard (board.md), task ledger, and an append-only event log (log.jsonl)
@@ -74,7 +74,7 @@ import { HOOK_OFFLINE_JS } from '../shared/hookOffline';
 import { MD_LISTS_MCP } from './listsMcp';
 import { bothEnv } from '../shared/envName';
 import { withToolAliases } from './agentBinAliases';
-import { liveNamesakes, similarLive, supersededArchived } from './namesakes';
+import { similarLive, successorOf, supersededArchived } from './namesakes';
 
 /** The subset of HarnessConfig the hive consumes for the default-MCP merge.
  *  Kept as a local shape so hive.ts never imports the foundation-owned config
@@ -116,6 +116,12 @@ export interface HiveMessage {
    *  overwrite, another message in the recipient's inbox); this keeps the
    *  agent's own label for its threading. */
   agent_id_hint?: string;
+  /** A message this one replaces (an earlier one from the same sender, e.g. a
+   *  correction or a cancel). If the recipient has not handled it yet, the
+   *  router files the old one under inbox/.done/ (marked `superseded_by`). */
+  supersedes?: string;
+  /** Set by the router on a message it filed because a later one replaced it. */
+  superseded_by?: string;
 }
 
 /** One hive message reshaped for the voice read-layer (`hive:messages`): the
@@ -368,12 +374,60 @@ function sleepSync(ms: number): void {
 }
 
 /** Filesystem- and sort-safe timestamp, e.g. 2026-05-30T14-03-11-123Z. */
-function stamp(): string {
-  return new Date().toISOString().replace(/[:.]/g, '-');
+function stamp(ms = Date.now()): string {
+  return new Date(ms).toISOString().replace(/[:.]/g, '-');
 }
 
 function shortRand(): string {
   return randomBytes(3).toString('hex');
+}
+
+/** Last millisecond a message id was minted at, and the sequence within it. */
+let lastIdMs = 0;
+let idSeq = 0;
+
+/**
+ * A new message id that sorts in the order ids were minted: the time (never
+ * going backwards in this process, even if the clock does), then a fixed-width
+ * sequence within that millisecond, then a random tail against another process
+ * minting in the same millisecond. A random tiebreak alone let two messages
+ * routed in the same millisecond sort in either order, so an agent reading its
+ * inbox by name could take a later "cancel X" before the "do X" it cancels.
+ */
+export function nextMessageId(now = Date.now()): string {
+  const ms = Math.max(now, lastIdMs);
+  idSeq = ms === lastIdMs ? idSeq + 1 : 0;
+  lastIdMs = ms;
+  return `${stamp(ms)}-${idSeq.toString(36).padStart(4, '0')}-${shortRand()}`;
+}
+
+/** A roster time for the oldest unread message: local "HH:MM" today, else
+ *  "YYYY-MM-DD HH:MM". */
+export function unreadSinceLabel(ms: number, now = Date.now()): string {
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, '0');
+  const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+  return d.toDateString() === new Date(now).toDateString()
+    ? hm
+    : `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${hm}`;
+}
+
+/** When a router-minted message id (or its file name) was minted, epoch ms;
+ *  null for a name that does not start with the stamp. */
+export function messageIdTime(name: string): number | null {
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z/.exec(name);
+  if (!m) return null;
+  const t = Date.parse(`${m[1]}T${m[2]}:${m[3]}:${m[4]}.${m[5]}Z`);
+  return Number.isFinite(t) ? t : null;
+}
+
+/**
+ * Outbox files in the order they were written: by modification time, then by
+ * name (an agent that writes several in one go usually numbers them). readdir
+ * order is the file system's, not the sender's.
+ */
+export function sendOrder<T extends { name: string; mtimeMs: number }>(files: ReadonlyArray<T>): T[] {
+  return [...files].sort((a, b) => (a.mtimeMs - b.mtimeMs) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
 /** Non-memory files `mempalace mine` must not ingest (Claude Code hooks config,
@@ -1335,9 +1389,7 @@ export class HiveManager {
       // Sections the Memory screen shows per project (shared/memorySections.ts).
       writeFileSync(memory, memoryTemplate(meta.name, meta.id, this.projectTypeOf(meta.cwd)), 'utf8');
     }
-    ensureMineIgnore(dir); // keep settings.json / cursor / messages out of mempalace's index
-    const cursor = join(dir, 'cursor.json');
-    if (!existsSync(cursor)) this.writeJson(cursor, { lastProcessed: null });
+    ensureMineIgnore(dir); // keep settings.json / messages out of mempalace's index
 
     // upsert registry — spread the PRIOR entry first so a respawn preserves
     // fields the spawn `meta` doesn't carry, above all `sessionId`. Without this,
@@ -2646,35 +2698,6 @@ export class HiveManager {
     for (const id of [...this.proxyChildren.keys()]) this.stopProxyBridge(id);
   }
 
-  /**
-   * Drain an agent's inbox for the Stop hook. Returns whether to block-to-continue
-   * and the message text to feed back. Uses the per-agent cursor so a message is
-   * surfaced exactly once (no infinite loop).
-   */
-  drainForStop(agentId: string): { block: boolean; reason?: string } {
-    const dir = this.agentDir(agentId);
-    if (!existsSync(dir)) return { block: false };
-    const cursorPath = join(dir, 'cursor.json');
-    const cursor = this.readJson<{ lastProcessed: string | null }>(cursorPath, { lastProcessed: null });
-    const fresh = this.inbox(agentId)
-      .filter((m) => !cursor.lastProcessed || m.id > cursor.lastProcessed)
-      .sort((a, b) => (a.id < b.id ? -1 : 1));
-    if (fresh.length === 0) return { block: false };
-
-    cursor.lastProcessed = fresh[fresh.length - 1].id;
-    this.atomicWriteJson(cursorPath, cursor);
-    this.appendLog({ kind: 'drain', agentId, count: fresh.length });
-
-    const lines = fresh.map((m) => `- [from ${m.from}, ${m.act}] ${m.subject}: ${m.body}`).join('\n');
-    const reason = [
-      `You have ${fresh.length} new hive message(s) in your inbox. Address them before finishing:`,
-      lines,
-      // Native separators (join, not string-concatenated `/`) so a Windows agent is
-      // handed a path its own shell/tools accept, not `C:\…\agents\god/inbox/`.
-      `Open the files in ${join(dir, 'inbox')} for full detail, act on each, then move handled ones to ${join(dir, 'inbox', '.done')}. Reply via your outbox if a message requires it.`
-    ].join('\n');
-    return { block: true, reason: this.forAgent(reason) };
-  }
 
   // — agent-facing text —
 
@@ -2887,7 +2910,7 @@ export class HiveManager {
       browserLine,
       '',
       'HIVE PROTOCOL — follow it every task:',
-      `1. At the START of a task, read ${inDir('memory.md')} and EVERY file in ${inDir('inbox')} (messages other agents sent you). After handling an inbox message, move its file into ${inDir('inbox', '.done')}.${meta.isGod ? '' : ` ${inDir('handoff.md')}, when it exists, is your own note from a previous session: read it at the start of a session (the inbox and the task board win where they disagree).`}`,
+      `1. At the START of a task, read ${inDir('memory.md')} and EVERY file in ${inDir('inbox')} (messages other agents sent you), oldest first: list it with \`ls\`, since Glob/Grep skip it. A later message that contradicts an earlier one wins, and a cancel never undoes finished or approved work without asking the sender. After handling an inbox message, move its file into ${inDir('inbox', '.done')}.${meta.isGod ? '' : ` ${inDir('handoff.md')}, when it exists, is your own note from a previous session: read it at the start of a session (the inbox and the task board win where they disagree).`}`,
       `2. Record durable knowledge in ${inDir('memory.md')}, one dated bullet each, ${memoryInstruction(this.projectTypeOf(meta.cwd))}. Correct or remove a bullet when it stops being true: people read this per project, and stale facts mislead the next agent.`,
       `3. To ask another agent for something or share information, write ONE message JSON into ${inDir('outbox')} (schema: ${inRoot(PROTOCOL_DIR, 'messages.md')}). NEVER write into another agent's folder — the orchestrator delivers your outbox.`,
       meta.isGod
@@ -2931,7 +2954,7 @@ export class HiveManager {
     const act = (partial.act ?? 'inform') as MessageAct;
     // `id` names the inbox FILE, and an agent writes its own outbox: anything
     // but a plain name (`../../x`) would let it write JSON anywhere main can.
-    const safeId = typeof partial.id === 'string' && SAFE_MSG_ID.test(partial.id) ? partial.id : `${stamp()}-${shortRand()}`;
+    const safeId = typeof partial.id === 'string' && SAFE_MSG_ID.test(partial.id) ? partial.id : nextMessageId();
     return {
       id: safeId,
       conversation: partial.conversation ?? `conv-${shortRand()}`,
@@ -2951,8 +2974,40 @@ export class HiveManager {
       hops: Math.max(0, Math.min(typeof partial.hops === 'number' ? partial.hops : 0, HOP_CAP)),
       requires_reply: partial.requires_reply ?? ['request', 'query', 'propose'].includes(act),
       needs_human: partial.needs_human ?? false,
-      created_at: partial.created_at ?? new Date().toISOString()
+      created_at: partial.created_at ?? new Date().toISOString(),
+      ...(typeof partial.supersedes === 'string' && SAFE_MSG_ID.test(partial.supersedes.trim())
+        ? { supersedes: partial.supersedes.trim() } : {})
     };
+  }
+
+  /**
+   * Move `agentId`'s inbox message `msgId` to inbox/.done/, optionally marking
+   * why. Only a plain message id, only when it is still pending, and only when
+   * `from` (if given) sent it. False when nothing moved. Never throws.
+   */
+  private fileInboxMessage(
+    agentId: string,
+    msgId: string,
+    opts: { from?: string; mark?: Partial<HiveMessage>; when?: (msg: HiveMessage) => boolean } = {}
+  ): boolean {
+    if (!SAFE_MSG_ID.test(msgId) || !SAFE_MSG_ID.test(agentId)) return false;
+    const inbox = join(this.agentDir(agentId), 'inbox');
+    const src = join(inbox, `${msgId}.json`);
+    try {
+      if (!existsSync(src)) return false;
+      const msg = JSON.parse(readFileSync(src, 'utf8')) as HiveMessage;
+      if (opts.from && msg.from !== opts.from) return false;
+      if (opts.when && !opts.when(msg)) return false;
+      mkdirSync(join(inbox, '.done'), { recursive: true });
+      const dest = join(inbox, '.done', `${msgId}.json`);
+      if (opts.mark) {
+        this.atomicWriteJson(dest, { ...msg, ...opts.mark });
+        rmSync(src, { force: true });
+      } else {
+        renameSync(src, dest);
+      }
+      return true;
+    } catch { return false; }
   }
 
   /** Atomically deliver a message into a recipient agent's inbox.
@@ -3003,7 +3058,25 @@ export class HiveManager {
     return msg;
   }
 
-  private routeMessage(msg: HiveMessage): void {
+  /**
+   * File the message a routed reply answers, out of the replier's inbox. Only a
+   * reply that closes it: a `done` or `refuse`, or an `inform` answering an
+   * `inform`. An `agree`, a `query` or a `propose` in reply leaves the request
+   * open, and filing it would hide unfinished work from the resume, the wake
+   * watchdog and settleInbox. Only once the reply was delivered somewhere: a
+   * held, bounced or dropped reply answered no one.
+   */
+  private fileAnswered(reply: HiveMessage, delivered: string[]): void {
+    if (!reply.in_reply_to || delivered.length === 0) return;
+    const closes = (orig: HiveMessage): boolean => reply.act === 'done' || reply.act === 'refuse'
+      || (reply.act === 'inform' && orig.act === 'inform');
+    if (this.fileInboxMessage(reply.from, reply.in_reply_to, { when: closes })) {
+      this.appendLog({ kind: 'inbox-filed-on-reply', agentId: reply.from, id: reply.in_reply_to, act: reply.act });
+    }
+  }
+
+  /** Route one message; returns the agents that took it (after any re-route). */
+  private routeMessage(msg: HiveMessage): string[] {
     const reg = this.registry();
     const godId = reg.godId ?? 'god';
     // The hive has no separate human-approval queue — approvals are native to
@@ -3055,8 +3128,10 @@ export class HiveManager {
       if (t !== godId && reg.agents[t]?.archived) {
         const sender = reg.agents[msg.from];
         const tell = !!sender && !sender.archived;
-        const live = liveNamesakes(reg.agents, t);
-        const heir = live.length === 1 && live[0] !== msg.from ? live[0] : undefined;
+        // The recorded successor (supersededBy, followed to a live agent) first,
+        // then a single live namesake.
+        const successor = successorOf(reg.agents, t);
+        const heir = successor.live && successor.live !== msg.from ? successor.live : undefined;
         if (heir) {
           this.appendLog({ kind: 'archived-recipient', from: msg.from, to: t, id: msg.id, act: msg.act, reroutedTo: heir });
           if (tell) {
@@ -3078,6 +3153,9 @@ export class HiveManager {
           this.appendLog({ kind: 'archived-recipient', from: msg.from, to: t, id: msg.id, act: msg.act });
           if (tell) {
             const similar = similarLive(reg.agents, t).filter((k) => k !== msg.from);
+            const heirName = successor.replacedBy
+              ? `"${successor.replacedBy}"${reg.agents[successor.replacedBy]?.archived ? ' (archived too)' : ''}`
+              : '';
             const who = similar.length
               ? `Live agents with a similar name: ${similar.map((k) => `${k} "${reg.agents[k]?.name ?? k}"`).join(', ')}. `
               : 'No live agent has a similar name. ';
@@ -3088,9 +3166,10 @@ export class HiveManager {
               conversation: msg.conversation,
               hops: msg.hops + 1,
               requires_reply: false,
-              subject: `[no one is there to answer — "${t}" is archived] ${msg.subject}`,
+              subject: `[no one is there to answer — "${t}" is archived${heirName ? `, replaced by ${heirName}` : ''}] ${msg.subject}`,
               body: `Your ${msg.act} to ${t} was filed in its inbox, but ${t} has no live terminal (archived), `
                 + `so it will only be read if ${t} is restored or re-hired under the same id. `
+                + (heirName ? `It was replaced by ${heirName}. ` : '')
                 + who
                 + 'If this matters, send it to an agent on the live roster or hire one.'
             }, 'system'));
@@ -3110,11 +3189,11 @@ export class HiveManager {
         } else delivered.push(t);
         continue;
       }
-      // 1d — proxy-tier providers (qwen) CAN receive inbox, but only via a
-      // SYNTHESIZED Stop, which just advances the cursor — the sidecar observes the
-      // CLI's stream and can't inject a drain reason back into its turn. So the real
+      // 1d — proxy-tier providers (qwen) report only a synthesized Stop, and no
+      // hook can carry mail into their turn — the sidecar observes the
+      // CLI's stream and can't inject anything back into its turn. So the real
       // mail rides the terminal work-order path verbatim, exactly like a hookless
-      // provider; the synthesized Stop→drain keeps the cursor in step.
+      // provider.
       const proxyDesc = bridgeOf(reg.agents[t]?.provider);
       if (t !== godId && proxyDesc?.kind === 'proxy' && proxyDesc.inboxDelivery === 'terminal') {
         if (!this.emitTerminalHandoff(msg, t)) {
@@ -3132,17 +3211,41 @@ export class HiveManager {
         this.bounceToGod(msg, godId, `[undeliverable — no agent "${t}" on this floor; check the id against the roster] ${msg.subject}`);
       }
     }
+    // A message that replaces an earlier one from the same sender: where the
+    // earlier one is still unread, file it so it is never acted on. Already
+    // handled? It stays where it is; the recipient sees `supersedes` and the
+    // protocol says how to treat it (never undo finished work unasked).
+    if (msg.supersedes) {
+      for (const t of delivered) {
+        // A router id, or else the sender's own label for it: the label map
+        // (threadRef) is in memory only and capped, so after a restart the
+        // label is looked up in the recipient's inbox (agent_id_hint).
+        const old = existsSync(join(this.agentDir(t), 'inbox', `${msg.supersedes}.json`))
+          ? msg.supersedes
+          : this.inbox(t).find((m) => m.from === msg.from && m.agent_id_hint === msg.supersedes)?.id;
+        if (!old) {
+          this.appendLog({ kind: 'superseded-not-pending', from: msg.from, to: t, ref: msg.supersedes, by: msg.id });
+          continue;
+        }
+        if (this.fileInboxMessage(t, old, { from: msg.from, mark: { superseded_by: msg.id } })) {
+          this.appendLog({ kind: 'superseded', from: msg.from, to: t, id: old, by: msg.id });
+        }
+      }
+    }
     this.appendLog({ kind: 'message', from: msg.from, to: msg.to, act: msg.act, subject: msg.subject, id: msg.id, delivered });
     this.emitMessage(msg, targets);
     // Main-process observer (e.g. the closing-time controller watching for the
     // team's ACKs and the god's COMPLETE). Best-effort, never breaks routing.
-    try { this.routedObserver?.(msg, targets); } catch { /* observer error */ }
+    try { this.routedObserver?.(msg, targets, delivered); } catch { /* observer error */ }
+    return delivered;
   }
 
-  /** Observer invoked for EVERY routed message with its resolved targets.
-   *  Used by main-process features that react to hive traffic (closing time). */
-  private routedObserver: ((msg: HiveMessage, targets: string[]) => void) | null = null;
-  setRoutedObserver(cb: ((msg: HiveMessage, targets: string[]) => void) | null): void {
+  /** Observer invoked for EVERY routed message with its resolved targets and
+   *  the agents that actually took it (after any re-route to a successor).
+   *  Used by main-process features that react to hive traffic (closing time,
+   *  the mid-turn mail note). */
+  private routedObserver: ((msg: HiveMessage, targets: string[], delivered: string[]) => void) | null = null;
+  setRoutedObserver(cb: ((msg: HiveMessage, targets: string[], delivered: string[]) => void) | null): void {
     this.routedObserver = cb;
   }
 
@@ -3241,79 +3344,91 @@ export class HiveManager {
     const agentsDir = join(root, 'agents');
     if (!existsSync(agentsDir)) return 0;
     let routed = 0;
+    // Every pending outbox file on the floor, routed oldest first. Ids are
+    // minted as each one is routed (nextMessageId), so this order is the order
+    // they sort in every recipient's inbox: a sender's "cancel X" can never
+    // overtake its "do X", whichever folder or name the file system lists first.
+    const pending: Array<{ id: string; outbox: string; name: string; mtimeMs: number }> = [];
     for (const id of readdirSync(agentsDir)) {
       const outbox = join(agentsDir, id, 'outbox');
       if (!existsSync(outbox)) continue;
-      for (const f of readdirSync(outbox)) {
-        if (!f.endsWith('.json')) continue;
-        const full = join(outbox, f);
+      for (const name of readdirSync(outbox)) {
+        if (!name.endsWith('.json')) continue;
+        let mtimeMs = 0;
+        try { mtimeMs = statSync(join(outbox, name)).mtimeMs; } catch { continue; }
+        pending.push({ id, outbox, name, mtimeMs });
+      }
+    }
+    for (const { id, outbox, name: f } of sendOrder(pending)) {
+      const full = join(outbox, f);
+      try {
+        const raw = readFileSync(full, 'utf8');
+        let partial: Partial<HiveMessage>;
         try {
-          const raw = readFileSync(full, 'utf8');
-          let partial: Partial<HiveMessage>;
-          try {
-            partial = JSON.parse(raw) as Partial<HiveMessage>;
-          } catch {
-            const repaired = repairLiteralLineBreaksInJsonStrings(raw);
-            if (!repaired.changed) {
-              this.appendLog({ kind: 'drop', reason: 'malformed-json', from: id, file: f });
-              try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
-              continue;
-            }
-            try {
-              partial = JSON.parse(repaired.text) as Partial<HiveMessage>;
-            } catch {
-              this.appendLog({ kind: 'drop', reason: 'malformed-json', from: id, file: f });
-              try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
-              continue;
-            }
-            this.appendLog({
-              kind: 'outbox-repair',
-              from: id,
-              file: f,
-              repair: 'literal-line-break'
-            });
-          }
-          // id and from are the harness's (PROTOCOL.md): an agent-chosen id
-          // could collide with another message in the recipient's inbox and
-          // overwrite it, and an agent-chosen from could claim to be god or the
-          // human. The sender is the owner of the outbox; the id is minted here.
-          let msg = this.normalize({ ...partial, id: undefined }, id);
-          msg.from = id;
-          if (typeof partial.from === 'string' && partial.from !== id) {
-            this.appendLog({ kind: 'outbox-from-replaced', from: id, claimed: partial.from.slice(0, 128), id: msg.id });
-          }
-          if (msg.in_reply_to) msg.in_reply_to = this.threadRef(id, msg.to, msg.in_reply_to);
-          const hint = typeof partial.id === 'string' ? partial.id.trim().slice(0, 128) : '';
-          if (hint) {
-            msg.agent_id_hint = hint;
-            this.rememberAgentId(id, hint, msg.id);
-          }
-          // What leaves a custodian is redacted first (criticalConnections.ts);
-          // the archived copy is the redacted one, never the raw text.
-          const out = this.outgoing(msg);
-          // Held for the human's sign-off (a custodian's mail): main keeps the
-          // redacted copy; the raw file goes, and nothing is routed.
-          if (out.hold) {
-            rmSync(full, { force: true });
-            this.appendLog({ kind: 'outbox-held', from: id, id: msg.id, to: msg.to, ...(out.note ? { note: out.note } : {}) });
-            continue;
-          }
-          if (out.note) {
-            msg = out.msg;
-            writeFileSync(join(outbox, '.sent', f), JSON.stringify(msg, null, 2), 'utf8');
-            rmSync(full, { force: true });
-            this.appendLog({ kind: 'outbox-redacted', from: id, id: msg.id, note: out.note });
-            this.routeMessage(msg);
-            routed++;
-            continue;
-          }
-          this.routeMessage(msg);
-          renameSync(full, join(outbox, '.sent', f)); // archive, don't reprocess
-          routed++;
+          partial = JSON.parse(raw) as Partial<HiveMessage>;
         } catch {
-          // malformed file — quarantine so we don't spin on it
-          try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
+          const repaired = repairLiteralLineBreaksInJsonStrings(raw);
+          if (!repaired.changed) {
+            this.appendLog({ kind: 'drop', reason: 'malformed-json', from: id, file: f });
+            try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
+            continue;
+          }
+          try {
+            partial = JSON.parse(repaired.text) as Partial<HiveMessage>;
+          } catch {
+            this.appendLog({ kind: 'drop', reason: 'malformed-json', from: id, file: f });
+            try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
+            continue;
+          }
+          this.appendLog({
+            kind: 'outbox-repair',
+            from: id,
+            file: f,
+            repair: 'literal-line-break'
+          });
         }
+        // id and from are the harness's (PROTOCOL.md): an agent-chosen id
+        // could collide with another message in the recipient's inbox and
+        // overwrite it, and an agent-chosen from could claim to be god or the
+        // human. The sender is the owner of the outbox; the id is minted here.
+        let msg = this.normalize({ ...partial, id: undefined }, id);
+        msg.from = id;
+        if (typeof partial.from === 'string' && partial.from !== id) {
+          this.appendLog({ kind: 'outbox-from-replaced', from: id, claimed: partial.from.slice(0, 128), id: msg.id });
+        }
+        if (msg.in_reply_to) msg.in_reply_to = this.threadRef(id, msg.to, msg.in_reply_to);
+        // `supersedes` may name the sender's own label for its earlier message.
+        if (msg.supersedes) msg.supersedes = this.threadRef(id, msg.to, msg.supersedes);
+        const hint = typeof partial.id === 'string' ? partial.id.trim().slice(0, 128) : '';
+        if (hint) {
+          msg.agent_id_hint = hint;
+          this.rememberAgentId(id, hint, msg.id);
+        }
+        // What leaves a custodian is redacted first (criticalConnections.ts);
+        // the archived copy is the redacted one, never the raw text.
+        const out = this.outgoing(msg);
+        // Held for the human's sign-off (a custodian's mail): main keeps the
+        // redacted copy; the raw file goes, and nothing is routed.
+        if (out.hold) {
+          rmSync(full, { force: true });
+          this.appendLog({ kind: 'outbox-held', from: id, id: msg.id, to: msg.to, ...(out.note ? { note: out.note } : {}) });
+          continue;
+        }
+        if (out.note) {
+          msg = out.msg;
+          writeFileSync(join(outbox, '.sent', f), JSON.stringify(msg, null, 2), 'utf8');
+          rmSync(full, { force: true });
+          this.appendLog({ kind: 'outbox-redacted', from: id, id: msg.id, note: out.note });
+          this.fileAnswered(msg, this.routeMessage(msg));
+          routed++;
+          continue;
+        }
+        this.fileAnswered(msg, this.routeMessage(msg));
+        renameSync(full, join(outbox, '.sent', f)); // archive, don't reprocess
+        routed++;
+      } catch {
+        // malformed file — quarantine so we don't spin on it
+        try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
       }
     }
     if (routed > 0) this.commit(`hive: routed ${routed} message(s)`);
@@ -3599,6 +3714,22 @@ export class HiveManager {
   async inboxBacklogAsync(id: string): Promise<number> {
     try { return (await readdirAsync(join(this.agentDir(id), 'inbox'))).filter((f) => f.endsWith('.json')).length; } catch { return 0; }
   }
+  /** The undrained inbox count plus when the oldest of it arrived (epoch ms;
+   *  null when the inbox is empty). A high count alone does not say whether the
+   *  agent is behind or merely busy for a minute. The time comes from the id the
+   *  router minted (main's clock, no stat); only a file whose name carries no
+   *  such stamp is stat'ed, and a WSL floor's file times can drift. */
+  async inboxStatsAsync(id: string): Promise<{ count: number; oldestMs: number | null }> {
+    const dir = join(this.agentDir(id), 'inbox');
+    let files: string[];
+    try { files = (await readdirAsync(dir)).filter((f) => f.endsWith('.json')); } catch { return { count: 0, oldestMs: null }; }
+    const times = await Promise.all(files.map((f) => {
+      const minted = messageIdTime(f);
+      return minted !== null ? minted : statAsync(join(dir, f)).then((s) => s.mtimeMs, () => null);
+    }));
+    const known = times.filter((t): t is number => typeof t === 'number');
+    return { count: files.length, oldestMs: known.length ? Math.min(...known) : null };
+  }
   inboxBacklog(id: string): number {
     const dir = join(this.agentDir(id), 'inbox');
     if (!existsSync(dir)) return 0;
@@ -3707,7 +3838,7 @@ export class HiveManager {
    *  Codex's hook contract is already Claude-shaped: snake_case stdin
    *  (hook_event_name/tool_name/tool_input/session_id/cwd) and a matching response
    *  contract, where `Stop` honoring {decision:'block',reason} means "continue,
-   *  using reason as the next prompt" — exactly what drainForStop() returns. So we
+   *  using reason as the next prompt" (HookServer no longer blocks at Stop). So we
    *  reuse the Claude `cth-hook` shim VERBATIM (no translator, unlike agy) and let
    *  HookServer handle everything unchanged.
    *
@@ -3752,7 +3883,7 @@ export class HiveManager {
       // this config.toml from the user's (their model/provider/trust settings carry
       // over) and append a `[[hooks.<Event>]]` group per event, each pointing at the
       // SAME cth-hook shim — reused verbatim (Codex's hook payload + response are
-      // already Claude-shaped, so HookServer/drainForStop run unchanged). Regenerated
+      // already Claude-shaped, so HookServer runs unchanged). Regenerated
       // each spawn (idempotent). Serialize the generated command as a TOML basic
       // string; JSON string escaping is compatible here and, on POSIX, preserves
       // the embedded quotes required when a user-selected hive path has spaces.
@@ -4297,7 +4428,7 @@ export class HiveManager {
         agents?: Array<{
           id: string; name?: string; role?: string; isGod?: boolean;
           breaker?: string; tokens?: number | null; usd?: number | null;
-          lastTool?: string | null; lastActiveSecAgo?: number | null; inboxBacklog?: number;
+          lastTool?: string | null; lastActiveSecAgo?: number | null; inboxBacklog?: number; inboxUnreadSince?: string | null;
           onHold?: boolean;
         }>;
       };
@@ -4327,7 +4458,14 @@ export class HiveManager {
         if (a.usd) bits.push(`$${a.usd.toFixed(2)}`);
         // null = its engine has reported no usage (yet), which is not "spent nothing".
         if (a.tokens === null && a.usd === null) bits.push('usage not reported');
-        if (a.inboxBacklog) bits.push(`inbox ${a.inboxBacklog}`);
+        if (a.inboxBacklog) {
+          // Since when the oldest of it has waited: a count alone cannot tell an
+          // agent that is behind from one that got mail a minute ago. An
+          // absolute time, so the line (and its signature) changes only when
+          // the backlog does, never just because a minute passed.
+          const since = Date.parse(a.inboxUnreadSince ?? '');
+          bits.push(Number.isFinite(since) ? `inbox ${a.inboxBacklog}, unread since ${unreadSinceLabel(since)}` : `inbox ${a.inboxBacklog}`);
+        }
         if (a.breaker && a.breaker !== 'ok' && a.breaker !== 'none') bits.push(`breaker ${a.breaker}`);
         if (a.isGod) bits.push('you');
         // First in the row after the role would be louder, but this reads in
