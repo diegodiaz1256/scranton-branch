@@ -2,6 +2,8 @@
 
 ## What's new
 
+This release ships for Windows and Linux (and the server). macOS builds will follow.
+
 - **WSL hooks keep answering under load.** Under heavy load (Docker, a busy VM) agents in WSL had every Bash call refused for minutes, because one slow answer from the WSL bridge counted as "the office did not answer". The hook now retries within each CLI's own hook timeout, the bridge recovers from failed connects, start timeouts and relaunches, and a toast tells you when misses pile up.
 - **Agents in WSL come back after WSL restarts.** When the distro stops (`wsl --shutdown`, an update, an idle VM), the app starts it again and resumes its agents, with a backoff and a limit; temps are not revived. The bridge sends a heartbeat and is relaunched when it hangs, and the status poll no longer blocks the window on `wsl.exe`.
 - **A failed WSL probe is not "not installed".** A probe that timed out or failed no longer rejects a spawn with "engine CLI is not installed inside WSL". WSL paths with spaces, distros whose names share a prefix, a `~/.profile` that prints, and files dropped on a WSL terminal are now translated correctly.
@@ -61,9 +63,7 @@ From 1.0.0 Scranton Branch is licensed under the **Apache License 2.0**. If you 
 ## Downloads
 
 ### macOS
-| | |
-|---|---|
-| Universal (Apple Silicon + Intel) | [`Scranton-Branch-1.3.3-mac-universal.dmg`](https://github.com/diegodiaz1256/scranton-branch/releases/latest/download/Scranton-Branch-1.3.3-mac-universal.dmg) |
+macOS builds of 1.3.3 will follow. Until then, the 1.3.2 build is on [its release page](https://github.com/diegodiaz1256/scranton-branch/releases/tag/v1.3.2), and a Mac on 1.3.2 is not offered an update.
 
 ### Windows
 | | |
