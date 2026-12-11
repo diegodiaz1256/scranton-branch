@@ -41,6 +41,7 @@ import { normalizeWeekly, weeklyDelayMs } from '../shared/weeklySchedule';
 import {
   getBranch, getStatus, getLog, getBranches, getAheadBehind, isRepo, getDiff, mainRepoRoot,
   addWorktree, removeWorktree, worktreeHasUnintegratedWork, worktreeIsGcSafe,
+  resolveWorktreeBase, worktreeBaseLabel, type WorktreeBase,
   getLogGraph, getCommitFiles, getFileAtRev, compareRefs, listWorktrees, checkoutRef
 } from './git';
 import { linkWorktreeDeps, unlinkWorktreeDeps } from './worktreeDeps';
@@ -184,7 +185,7 @@ import { appendWorkLog, terminalTail, workerExitNotice, workLogLine, type WorkLo
 import { WorkSwitchClearer } from './workSwitch';
 import { detectWorkSwitches } from '../shared/workSwitch';
 import { clearCommandForProvider } from '../shared/providerAutomation';
-import { latestDone, archiveRequestProblem, legacyTemps } from './tempWorkers';
+import { latestDone, archiveRequestProblem, legacyTemps, tempRevival, restartedTempOrder, argsResume, hasUnreadOrder } from './tempWorkers';
 import { agentTempProblem, changedAccess, cloneProblem, inheritedAccess, parseAnswerer, tempQuotaOf, tempsAtOnce, withoutAccess, type AccessConfig, type Answerer } from '../shared/agentTemps';
 import { FreezeMonitor, instrumentEvents, instrumentIpc, instrumentTimers, type FreezeEntry } from './freezeLog';
 import { bothEnv } from '../shared/envName';
@@ -570,6 +571,9 @@ const worktreePaths = new Map<string, string>();
 /** id → the original repo cwd the worktree was created from (needed to run
  *  `git worktree remove` from the parent tree, not the worktree itself). */
 const worktreeOrigins = new Map<string, string>();
+/** id → what its worktree was cut from (resolved once, at creation), so the
+ *  teardown counts the agent's own commits instead of re-guessing the base. */
+const worktreeBases = new Map<string, WorktreeBase>();
 
 /** A live god-triggered ephemeral worker, tracked from spawn to teardown. */
 interface WorkerRec {
@@ -579,6 +583,8 @@ interface WorkerRec {
   objective?: string;     // what it was asked to do (for the orchestrator's work log)
   slack?: { channel: string; thread_ts: string };
   baseBranch: string;     // the branch its worktree was cut from (for ahead-of-base)
+  /** The commit its worktree was cut from: ahead-of-base is counted from it. */
+  baseSha?: string;
   spawnedAt: number;      // epoch ms
   releasing?: boolean;    // kill issued; awaiting teardownPty (skip re-processing)
   /** Per-worker WORK-token cap from the spawn-request (overrides the config
@@ -1066,6 +1072,7 @@ interface PreservedWorktree {
   wtPath: string;
   origCwd: string;        // the parent repo to run `git worktree remove` from
   baseBranch: string;     // re-checked against this for "integrated yet?"
+  baseSha?: string;       // the commit the worktree was cut from
   scratchDir: string | null; // HIVE_ROOT/agents/<workerId> — removed alongside the worktree
   slack?: { channel: string; thread_ts: string };
   preservedAt: number;    // epoch ms
@@ -1093,7 +1100,13 @@ const preservedWorktrees = new Map<string, PreservedWorktree>();
  * step is wrapped so a teardown error can never crash the caller (an IPC
  * handler or node-pty's onExit).
  */
-function teardownPty(id: string): void {
+function teardownPty(id: string, opts: { restart?: boolean } = {}): void {
+  // An in-place restart (kill, then spawn again under the same pty id): the
+  // agent is coming straight back in the same folder. So a worker stays
+  // tracked, its worktree is neither finalized nor reported as "preserved"
+  // (that told the orchestrator a live worker had ended), and its card stays on
+  // the floor. The respawn's pty:spawn settles it (see settleRestart).
+  const restart = opts.restart === true;
   // Ephemeral-worker flag, read BEFORE the cleanup below deletes the entry. All
   // worker deaths (done-release, idle/token reap, manual stop, crash) funnel
   // through here, so this is the one place their floor card gets archived
@@ -1128,11 +1141,15 @@ function teardownPty(id: string): void {
     }
   }
   // 2) Remove the isolated worktree, if any. Non-blocking; errors are logged.
-  const wtPath = worktreePaths.get(id);
+  //    Kept as is through a restart: the map entries stay so the agent's real
+  //    end later finalizes it.
+  const wtPath = restart ? undefined : worktreePaths.get(id);
   if (wtPath) {
     const origCwd = worktreeOrigins.get(id) ?? wtPath;
+    const wtBase = worktreeBases.get(id);
     worktreePaths.delete(id);
     worktreeOrigins.delete(id);
+    worktreeBases.delete(id);
     // Ephemeral workers get a SAFETY-GATED teardown: never auto-remove a worktree
     // that holds unintegrated work. This sits INSIDE teardownPty so it covers ALL
     // teardown routes — a worker that finished (controller kill), crashed, or was
@@ -1142,9 +1159,22 @@ function teardownPty(id: string): void {
       liveWorkers.delete(worker.workerId);
       void finalizeWorkerWorktree(wtPath, origCwd, worker);
     } else {
-      void finalizeAgentWorktree(wtPath, origCwd, agentId ?? id);
+      void finalizeAgentWorktree(wtPath, origCwd, agentId ?? id, wtBase);
     }
   }
+  if (restart) {
+    restartingPtys.add(id);
+    // A restart whose respawn never comes (the renderer went away) is an end.
+    setTimeout(() => {
+      if (restartingPtys.has(id) && !spawnsInFlight.has(id) && !ptyManager.list().some((p) => p.id === id)) {
+        restartingPtys.delete(id);
+        teardownPty(id);
+      }
+    }, 120_000).unref?.();
+    syncKeepAwake();
+    return;
+  }
+  restartingPtys.delete(id);
   // A worker whose isolation failed (non-repo cwd) has no worktree to gate above —
   // still clear its tracking entry so the controller stops watching a dead PTY.
   if (workerRec && liveWorkers.get(workerRec.workerId) === workerRec) liveWorkers.delete(workerRec.workerId);
@@ -1534,15 +1564,20 @@ async function processSkillRequests(): Promise<void> {
  *  existing one), so the agent resumes with its work intact. The base is the
  *  parent repo's current branch, which the worktree was cut from. Fail-safe:
  *  any uncertainty keeps it. */
-async function finalizeAgentWorktree(wtPath: string, origCwd: string, agentId: string): Promise<void> {
+async function finalizeAgentWorktree(wtPath: string, origCwd: string, agentId: string, cutFrom?: WorktreeBase): Promise<void> {
   try {
     const deps = await unlinkWorktreeDeps(origCwd, wtPath);
     // Like the temp-worker GC: a link still in place is kept, never deleted
     // through (Git for Windows would take the base's node_modules with it).
     if (!deps.ok) { console.error('[worktree] dependency unlink failed (worktree kept):', deps.error); return; }
-    const br = await getBranch(origCwd);
-    const base = 'current' in br && br.current ? br.current : 'HEAD';
-    const work = await worktreeHasUnintegratedWork(wtPath, base);
+    // The base recorded when the worktree was made, if this session made it;
+    // otherwise (a worktree re-entered after a restart) the parent's branch now.
+    let base = cutFrom?.branch ?? cutFrom?.sha ?? null;
+    if (!base) {
+      const br = await getBranch(origCwd);
+      base = 'current' in br && br.current ? br.current : 'HEAD';
+    }
+    const work = await worktreeHasUnintegratedWork(wtPath, base, cutFrom?.sha);
     if (work.keep) {
       console.warn(`[worktree] KEEPING ${agentId}'s worktree with unsaved work: ${wtPath} (${work.detail})`);
       try { hive.appendLog({ kind: 'worktree_kept', agentId, path: wtPath, branch: work.branch, base, dirty: work.dirty, ahead: work.ahead }); } catch { /* best-effort */ }
@@ -1566,19 +1601,19 @@ async function finalizeWorkerWorktree(wtPath: string, origCwd: string, worker: W
   try {
     const deps = await unlinkWorktreeDeps(origCwd, wtPath);
     if (!deps.ok) { console.error('[worktree] dependency unlink failed (worktree kept):', deps.error); return; }
-    const work = await worktreeHasUnintegratedWork(wtPath, worker.baseBranch);
+    const work = await worktreeHasUnintegratedWork(wtPath, worker.baseBranch, worker.baseSha);
     if (work.keep) {
       console.warn(`[worker] PRESERVING worktree with unintegrated work: ${wtPath} (${work.detail})`);
       // Track it so the GC sweep can reclaim it (+ scratch dir) once integrated —
       // the worker is gone from liveWorkers by now, so its identity lives here.
       preservedWorktrees.set(wtPath, {
-        workerId: worker.workerId, wtPath, origCwd, baseBranch: worker.baseBranch,
+        workerId: worker.workerId, wtPath, origCwd, baseBranch: worker.baseBranch, baseSha: worker.baseSha,
         scratchDir: workerScratchDir(worker.workerId), slack: worker.slack, preservedAt: Date.now()
       });
       informGod(
         `[worker worktree preserved] ${worker.workerId}`,
         `Ephemeral worker ${worker.workerId} ended but its worktree holds unintegrated work, so it was NOT auto-removed (you are the sole integrator).\n`
-        + `Worktree: ${wtPath}\nBranch: ${work.branch}\nState: ${work.detail}\n`
+        + `Worktree: ${wtPath}\nBranch: ${work.branch}\nCut from: ${worktreeBaseLabel(worker.baseBranch, worker.baseSha)}\nState: ${work.detail}\n`
         + `Review/merge it — it will be auto-reclaimed once its work lands in ${worker.baseBranch}, or remove it now with: git -C "${origCwd}" worktree remove "${wtPath}"`,
         worker.slack
       );
@@ -1594,7 +1629,7 @@ async function finalizeWorkerWorktree(wtPath: string, origCwd: string, worker: W
     // it (its worktree path is now absent) so the sweep's path-gone branch reclaims
     // the scratch after a window — same throttled path the preserved case uses.
     preservedWorktrees.set(wtPath, {
-      workerId: worker.workerId, wtPath, origCwd, baseBranch: worker.baseBranch,
+      workerId: worker.workerId, wtPath, origCwd, baseBranch: worker.baseBranch, baseSha: worker.baseSha,
       scratchDir: workerScratchDir(worker.workerId), slack: worker.slack, preservedAt: Date.now()
     });
   } catch (e) {
@@ -1987,12 +2022,18 @@ function archiveOrphanedAgents(): void {
       if (id === reg.godId) continue;        // god is never archived
       if (ptyForAgent(id)) continue;         // has a live PTY → genuinely active
       hive.setArchived(id, true);            // stale archived:false orphan → archive
+      orphanedAtBoot.add(id);
       console.log('[migration] archived orphaned agent (no live PTY):', id);
     }
   } catch (e) {
     console.error('[migration] archiveOrphanedAgents failed:', e);
   }
 }
+/** Ids archiveOrphanedAgents archived at this boot. The renderer adds the ones
+ *  its roster never knew (an agent that ran without a card) to its archived
+ *  list, so they show in Manager and can be reopened (shared/orphanedAgents.ts). */
+const orphanedAtBoot = new Set<string>();
+ipcMain.handle('hive:orphanedAtBoot', (): string[] => [...orphanedAtBoot]);
 
 /** One-time migration: ensure the built-in hourly ops standup exists for installs
  *  that predate it. Guarded by `opsStandupSeeded` so a user who later deletes the
@@ -4295,7 +4336,13 @@ function findCodexHomeForSession(sessionId: string, siblingsRoot: string): strin
 
 /** Spawn options shared by the `pty:spawn` IPC handler and the god-triggered
  *  ephemeral-worker watcher. */
-type AgentSpawnOptions = SpawnOptions & { hive?: AgentMeta; temp?: boolean; isolate?: boolean; resume?: boolean; requireResume?: boolean; resumeSessionId?: string; provider?: AgentProvider; noAutoInstall?: boolean; reopen?: boolean };
+type AgentSpawnOptions = SpawnOptions & { hive?: AgentMeta; temp?: boolean; isolate?: boolean; resume?: boolean; requireResume?: boolean; resumeSessionId?: string; provider?: AgentProvider; noAutoInstall?: boolean; reopen?: boolean;
+  /** What an isolated worktree is cut from, when the caller already resolved
+   *  it (processSpawnRequest): main-only, never taken from the renderer. */
+  baseRef?: WorktreeBase;
+  /** Renderer: if the start outlives the watchdog, send its card (or its
+   *  failure) when it settles; the caller kept the card it built. */
+  adoptLate?: boolean };
 
 /** Map a `ptyManager.spawn` failure string to the closed `agent_spawn_failed.reason`
  *  enum (analytics.ts). The two known strings come from PtyManager.spawn; anything
@@ -4312,9 +4359,26 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
   if (!opts || typeof opts.id !== 'string' || typeof opts.cwd !== 'string' || typeof opts.command !== 'string') {
     return { ok: false, error: 'invalid SpawnOptions' };
   }
+  // Main-only: a worktree base goes to git as an argument, so never take one
+  // from the renderer.
+  delete opts.baseRef;
+  const adoptLate = opts.adoptLate === true;
+  delete opts.adoptLate;
+  // The caller's own args, before the core adds any resume flag of its own.
+  const callerResumes = argsResume(opts.args);
   // Record the spawning window as the PTY's owner so its output routes ONLY back
   // to that floor, then run the shared spawn core.
   const owner = BrowserWindow.fromWebContents(evt.sender)?.webContents ?? null;
+  // The same terminal asked for twice: a start still in flight (the renderer
+  // gave up waiting on the watchdog below) or one already running. Running the
+  // core again would re-provision it; answer from what is there instead, before
+  // anything below touches the registry.
+  if (spawnsInFlight.has(opts.id)) {
+    return { ok: false, pending: true, error: 'it is still starting' };
+  }
+  if (ptyManager.list().some((p) => p.id === opts.id)) {
+    return { ok: false, error: `pty already exists for id ${opts.id}` };
+  }
   // A temp the orchestrator hired outlives an app restart as a temp (its hiring
   // is in the registry). Restore team used to bring it back as a regular agent
   // that nothing ever released: a finished temp sat on the roster for 3 days.
@@ -4324,49 +4388,171 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
   const tempId = opts.hive?.id;
   let temp: TempHiring | undefined;
   try { temp = tempId && hive.enabled() ? hive.registry().agents[tempId]?.temp : undefined; } catch { temp = undefined; }
-  if (tempId && temp && workerDoneAt(tempId, temp.spawnedAt) !== null) {
-    if (!opts.reopen) {
-      hive.setArchived(tempId, true);
-      console.log(`[worker] not restoring ${tempId}: it already signaled done`);
-      return { ok: false, error: 'its job is done (a finished temp is archived, not restored)', finishedTemp: true };
-    }
+  // A temp let go without a done (archive request, idle/token reap, stop) is
+  // just as finished: it used to be started again a second later under the
+  // same id, with an empty context and nobody told.
+  const revival = tempId && temp ? tempRevival(temp, workerDoneAt(tempId, temp.spawnedAt), opts.reopen === true) : 'none';
+  if (tempId && revival === 'refuse') {
+    settleRestart(opts.id, false);
+    hive.setArchived(tempId, true);
+    console.log(`[worker] not restoring ${tempId}: ${temp?.released ? 'it was released' : 'it already signaled done'}`);
+    return { ok: false, error: 'its job is done (a finished temp is archived, not restored)', finishedTemp: true };
+  }
+  if (tempId && revival === 'regular') {
     hive.setTemp(tempId, null);
     temp = undefined;
   }
   // A start that never finishes used to leave the UI waiting forever (the
-  // orchestrator never appeared, and nothing said why). Give up after 90 s
-  // with the step it was stuck on; the core keeps its own log of steps.
+  // orchestrator never appeared, and nothing said why). Stop waiting after 90 s
+  // with the step it is on, but the start itself keeps going: it has already
+  // written the registry and may yet open the terminal. So the answer is
+  // `pending`, not a failure (a failure invited a retry, which hired the same
+  // agent twice), and a start that finishes late is adopted below.
+  // Armed when this start gets its turn (spawnGate.ts), not when it is queued:
+  // a team restored in parallel waits in line, and that wait is not a stall.
   let timer: NodeJS.Timeout | undefined;
-  const watchdog = new Promise<{ ok: false; error: string }>((resolve) => {
-    timer = setTimeout(() => {
-      const at = spawnSteps.get(opts.id) ?? 'starting';
-      console.error(`[spawn ${opts.id}] still not started after 90 s (at: ${at})`);
-      resolve({ ok: false, error: `it did not start within 90 s (stuck at: ${at})` });
-    }, 90_000);
+  let timedOut = false;
+  let armWatchdog = (): void => { /* replaced below */ };
+  const watchdog = new Promise<{ ok: false; error: string; pending: true }>((resolve) => {
+    armWatchdog = () => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        const at = spawnSteps.get(opts.id) ?? 'starting';
+        console.error(`[spawn ${opts.id}] still not started after 90 s (at: ${at})`);
+        resolve({ ok: false, pending: true, error: `it is still starting after 90 s (at: ${at})` });
+      }, 90_000);
+    };
   });
   // A temp given another agent's access gets it again from that agent, as it
   // is NOW: never more than its parent, even if the human narrowed the parent
   // while the app was closed.
   if (tempId && temp?.accessFrom) applyTempAccess(temp.accessFrom, tempId);
+  spawnsInFlight.add(opts.id);
+  // One at a time (spawnGate.ts): a team coming up no longer freezes the app.
+  const core = spawnTurn(() => { armWatchdog(); return spawnAgentCore(opts, owner); })
+    .catch((e: unknown) => ({ ok: false as const, error: String(e) }))
+    .then((res) => {
+      if (res.ok && tempId && temp && !liveWorkers.has(tempId)) {
+        // Tracked again: released on its done, reaped idle or over its cap, and
+        // archived at teardown, measured from the ORIGINAL hiring.
+        liveWorkers.set(tempId, {
+          workerId: tempId, reqId: temp.reqId, name: opts.hive?.name, objective: temp.objective, slack: temp.slack,
+          baseBranch: temp.baseBranch, ...(temp.baseSha ? { baseSha: temp.baseSha } : {}), spawnedAt: temp.spawnedAt, tokenCap: temp.tokenCap, ptyId: opts.id,
+          ...(temp.hiredBy === 'agent' && temp.parent ? { parent: temp.parent } : {})
+        });
+        console.log(`[worker] restored temp ${tempId} is tracked again (pty ${opts.id})`);
+      }
+      if (res.ok && tempId && temp && res.resumed !== true && !callerResumes) redeliverTempOrder(tempId, temp);
+      return res;
+    })
+    .then((res) => {
+      settleRestart(opts.id, res.ok);
+      return res;
+    })
+    .finally(() => {
+      spawnsInFlight.delete(opts.id);
+      spawnStepsDone(opts.id);
+    });
   try {
-    // One at a time (spawnGate.ts): a team coming up no longer freezes the app.
-    const res = await Promise.race([spawnTurn(() => spawnAgentCore(opts, owner)), watchdog]);
-    if (res.ok && tempId && temp && !liveWorkers.has(tempId)) {
-      // Tracked again: released on its done, reaped idle or over its cap, and
-      // archived at teardown, measured from the ORIGINAL hiring.
-      liveWorkers.set(tempId, {
-        workerId: tempId, reqId: temp.reqId, name: opts.hive?.name, objective: temp.objective, slack: temp.slack,
-        baseBranch: temp.baseBranch, spawnedAt: temp.spawnedAt, tokenCap: temp.tokenCap, ptyId: opts.id,
-        ...(temp.hiredBy === 'agent' && temp.parent ? { parent: temp.parent } : {})
+    const res = await Promise.race([core, watchdog]);
+    if (timedOut && !res.ok) {
+      // The renderer stopped waiting. A caller that said it would adopt a late
+      // start (adoptLate: it kept the card it built) gets the outcome: the card
+      // when the start finishes, so the agent shows up (and in Manager) instead
+      // of running unseen until the next restart archives it, or the failure,
+      // so it can drop what it kept and say so. Other callers are not sent a
+      // card: a generic one would replace their richer entry.
+      void core.then((late) => {
+        const wc = owner && !owner.isDestroyed() ? owner : liveWebContents();
+        if (!late.ok) {
+          console.error(`[spawn ${opts.id}] late start failed: ${late.error ?? 'unknown error'}`);
+          if (adoptLate && opts.hive) {
+            try { wc?.send('hive:spawnLateFailed', { id: opts.hive.id, ptyId: opts.id, error: late.error ?? 'unknown error' }); } catch { /* window torn down */ }
+            breakerToast(`${opts.hive.name} did not start`, late.error ?? 'The start failed after the app stopped waiting for it.', opts.hive.id);
+          }
+          return;
+        }
+        console.log(`[spawn ${opts.id}] started after the watchdog${adoptLate ? '; adopting it on the floor' : ''}`);
+        if (!adoptLate || !opts.hive) return;
+        const card: AgentSpawnCard = {
+          id: opts.hive.id,
+          ptyId: opts.id,
+          name: opts.hive.name,
+          provider: opts.provider ?? opts.hive.provider ?? 'claude',
+          cwd: late.cwd ?? opts.cwd,
+          command: opts.command,
+          role: opts.hive.role,
+          worktreePath: late.worktreePath,
+          ...(opts.hive.isGod ? { isGod: true } : {}),
+          ...(opts.hive.isAssistant ? { isAssistant: true } : {})
+        };
+        try { wc?.send('hive:agentSpawned', card); } catch { /* window torn down */ }
       });
-      console.log(`[worker] restored temp ${tempId} is tracked again (pty ${opts.id})`);
     }
     return res;
   } finally {
     clearTimeout(timer);
-    spawnStepsDone(opts.id);
   }
 });
+
+/** A temp came back (Restore team, a restart, the wake revive) in a fresh
+ *  session: its conversation, and with it the work order, is gone. It used to
+ *  sit at 0% context with nobody told. Send the objective again, marked as a
+ *  restart, and tell whoever started it. Best-effort. */
+function redeliverTempOrder(tempId: string, temp: TempHiring): void {
+  const boss = temp.hiredBy === 'agent' && temp.parent ? temp.parent : 'god';
+  const objective = temp.objective?.trim();
+  // A temp from before objectives were recorded (legacyTemps): nothing to
+  // re-send, and nothing new to tell anyone.
+  if (!objective) return;
+  // Its order was never read: the fresh session finds it in the inbox.
+  const root = hive.root();
+  if (root && hasUnreadOrder(join(root, 'agents', tempId), temp.reqId)) {
+    console.log(`[worker] ${tempId} restarted in a fresh session; its task is still unread, not re-sent`);
+    return;
+  }
+  try {
+    hive.send({ to: tempId, conversation: `worker-${temp.reqId}`, act: 'request', subject: 'Restarted: your task again', body: restartedTempOrder(objective, boss) }, boss);
+    informOwner(
+      temp.hiredBy === 'agent' ? temp.parent : undefined,
+      `[temp restarted — fresh session] ${tempId}`,
+      `${tempId} was started again without its earlier conversation (context lost). Its task was sent to it again; it will check its branch for what it already did.`,
+      temp.slack
+    );
+    console.log(`[worker] ${tempId} restarted in a fresh session; task re-sent`);
+  } catch (e) {
+    console.error('[worker] re-sending a restarted temp\'s task failed:', e);
+  }
+}
+
+/** Persist that a temp was let go for good, so nothing but the human's Reopen
+ *  starts it again (tempRevival). Best-effort. */
+function markTempReleased(id: string): void {
+  try {
+    const t = hive.enabled() ? hive.registry().agents[id]?.temp : undefined;
+    if (t && !t.released) hive.setTemp(id, { ...t, released: true });
+  } catch { /* best-effort */ }
+}
+
+/** pty ids whose start is still running (see the pty:spawn watchdog). */
+const spawnsInFlight = new Set<string>();
+/** pty ids killed for an in-place restart (pty:kill `restart`) whose respawn
+ *  has not settled yet. Their teardown was deferred (teardownPty). */
+const restartingPtys = new Set<string>();
+/** The respawn after a restart settled: on success the agent simply goes on;
+ *  on failure it has ended after all, so finish the teardown deferred at the
+ *  kill (worktree gate, worker tracking, card). */
+function settleRestart(ptyId: string, ok: boolean): void {
+  if (!restartingPtys.delete(ptyId)) return;
+  if (!ok && !ptyManager.list().some((p) => p.id === ptyId)) teardownPty(ptyId);
+}
+/** The floor card main sends for an agent the renderer did not card itself
+ *  (mirrors AgentSpawnCard in the preload). `ptyId` defaults to `id`. */
+interface AgentSpawnCard {
+  id: string; ptyId?: string; name: string; provider?: string; cwd: string;
+  command?: string; role?: string; worktreePath?: string;
+  character?: string; accent?: string; isGod?: boolean; isAssistant?: boolean;
+}
 
 /** The step each agent start is on, for the watchdog and the log. */
 const spawnSteps = new Map<string, string>();
@@ -4394,7 +4580,41 @@ function spawnStepsDone(id: string): void {
  *  it can ALSO be invoked by the god-triggered ephemeral-worker watcher (which has
  *  no renderer `evt`). `owner` is the window that should receive this PTY's output
  *  (null → the primary window). Behavior-identical to the prior inline handler. */
-async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebContents | null): Promise<{ ok: boolean; error?: string; cwd?: string; worktreePath?: string; resumeNotFound?: boolean; resumed?: boolean; freshStart?: string; seedPrompt?: string }> {
+type SpawnCoreResult = { ok: boolean; error?: string; cwd?: string; worktreePath?: string; resumeNotFound?: boolean; resumed?: boolean; freshStart?: string; seedPrompt?: string };
+/** pty ids whose worktree was created (or re-entered) by the start in progress. */
+const worktreesThisStart = new Set<string>();
+async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebContents | null): Promise<SpawnCoreResult> {
+  worktreesThisStart.delete(opts.id);
+  let res: SpawnCoreResult;
+  try {
+    res = await spawnAgentCoreRun(opts, owner);
+  } catch (e) {
+    rollbackStartWorktree(opts.id);
+    throw e;
+  }
+  if (!res.ok) rollbackStartWorktree(opts.id);
+  worktreesThisStart.delete(opts.id);
+  return res;
+}
+/** A start that failed after making its worktree: forget it and put the
+ *  worktree through the usual gate (removed when it holds nothing, kept and
+ *  reported when it does). Left in the maps, a retry under the same id saw a
+ *  stale worktreePath while running in the user's checkout. */
+function rollbackStartWorktree(ptyId: string): void {
+  if (!worktreesThisStart.delete(ptyId)) return;
+  if (ptyManager.list().some((p) => p.id === ptyId)) return;
+  const wtPath = worktreePaths.get(ptyId);
+  const origCwd = worktreeOrigins.get(ptyId);
+  const cutFrom = worktreeBases.get(ptyId);
+  worktreePaths.delete(ptyId);
+  worktreeOrigins.delete(ptyId);
+  worktreeBases.delete(ptyId);
+  if (wtPath && origCwd) {
+    console.warn(`[worktree] ${ptyId} did not start; releasing its worktree ${wtPath}`);
+    void finalizeAgentWorktree(wtPath, origCwd, ptyId, cutFrom);
+  }
+}
+async function spawnAgentCoreRun(opts: AgentSpawnOptions, owner: Electron.WebContents | null): Promise<SpawnCoreResult> {
   // ── cwd INGESTION — expand `~` exactly once, here ───────────────────────────
   // This is the single door every agent spawn comes through (`pty:spawn` IPC and
   // the god-triggered ephemeral-worker watcher), so it is where a user-typed
@@ -4579,13 +4799,17 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       if (!resolve(wtPath).startsWith(resolve(wtRoot) + sep)) {
         console.error('[worktree] refusing unsafe worktree path for id:', opts.hive?.id ?? opts.id);
       } else {
-        const br = await getBranch(origCwd);
-        const baseBranch = 'current' in br && br.current ? br.current : 'main';
-        const wt = await addWorktree(origCwd, wtPath, baseBranch);
+        // Resolved once: by the caller (a worker's hiring) or here. A
+        // detached HEAD no longer falls back to the name 'main'.
+        const base = opts.baseRef ?? await resolveWorktreeBase(origCwd);
+        const wt = await addWorktree(origCwd, wtPath, base.sha ?? base.branch ?? 'HEAD');
         if (wt.ok) {
+          if (wt.reused) console.log(`[worktree] ${opts.id}: reusing its existing branch ${wt.branch}`);
           opts.cwd = wtPath;
           worktreePaths.set(opts.id, wtPath);
           worktreeOrigins.set(opts.id, origCwd);
+          worktreeBases.set(opts.id, base);
+          worktreesThisStart.add(opts.id);
           const deps = await linkWorktreeDeps(origCwd, wtPath);
           if (!deps.ok) console.error('[worktree] dependency link failed:', deps.error);
         } else {
@@ -5131,13 +5355,14 @@ ipcMain.handle('pty:redraw', (_evt, id: string) => {
   if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
   return ptyManager.redraw(id);
 });
-ipcMain.handle('pty:kill', (_evt, id: string) => {
+ipcMain.handle('pty:kill', (_evt, id: string, opts?: { restart?: boolean }) => {
   if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
   // Kill the process, then run the shared lifecycle teardown (archive the agent,
   // remove its isolated worktree, drop the maps). teardownPty is idempotent, so
   // node-pty firing onExit once the child actually dies is a harmless no-op.
+  // `restart`: the caller spawns it again under this id right away.
   const res = ptyManager.kill(id);
-  teardownPty(id);
+  teardownPty(id, { restart: opts?.restart === true });
   return res;
 });
 ipcMain.handle('pty:list', () => ptyManager.list());
@@ -8404,6 +8629,7 @@ function processArchiveRequests(dir = archiveRequestsDir(), requester?: string):
       // restored before its hiring was persisted) needs it said here.
       if (!rec) { try { liveWebContents()?.send('hive:agentArchived', { id }); } catch { /* window torn down */ } }
     }
+    markTempReleased(id);
     hive.setArchived(id, true);
     forgetTempAccess(id);
     console.log(`[worker] archived ${id} at the request of ${requester ?? 'the orchestrator'}`);
@@ -8712,9 +8938,14 @@ async function processSpawnRequest(filePath: string, ctx: SpawnCtx = {}): Promis
   } else if (!ptyManager.isCommandAvailable(bin)) return fail(`engine CLI "${bin}" is not installed`);
 
   const isolate = raw.isolate !== false; // default true
-  // Base branch the worktree will be cut from (for the ahead-of-base safety check).
-  let baseBranch = 'main';
-  try { const br = await getBranch(cwd); if ('current' in br && br.current) baseBranch = br.current; } catch { /* keep default */ }
+  // What the worktree is cut from, resolved ONCE here and handed to the spawn
+  // (it used to be looked up again by name there): the branch, for "has it
+  // landed yet", and the commit, which ahead-of-base is counted from. A
+  // detached HEAD is named by its commit rather than guessed as 'main'.
+  let base: WorktreeBase = { branch: null, sha: null };
+  try { base = await resolveWorktreeBase(cwd); } catch { /* keep unknown */ }
+  const baseBranch = base.branch ?? base.sha ?? 'main';
+  const baseSha = base.sha ?? undefined;
 
   const requestedName = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : '';
   const meta: AgentMeta = {
@@ -8743,7 +8974,8 @@ async function processSpawnRequest(filePath: string, ctx: SpawnCtx = {}): Promis
   const spawnOpts: AgentSpawnOptions = {
     id: workerId, cwd, command: bin, cols: 120, rows: 32,
     args: launch.args,
-    hive: meta, temp: true, isolate, provider, env: brokerEnv
+    hive: meta, temp: true, isolate, provider, env: brokerEnv,
+    ...(base.sha || base.branch ? { baseRef: base } : {})
   };
 
   let res: { ok: boolean; error?: string; worktreePath?: string };
@@ -8786,10 +9018,10 @@ async function processSpawnRequest(filePath: string, ctx: SpawnCtx = {}): Promis
   const tokenCap = typeof raw.tokenCap === 'number' && Number.isFinite(raw.tokenCap) && raw.tokenCap > 0
     ? raw.tokenCap : undefined;
   const spawnedAt = Date.now();
-  liveWorkers.set(workerId, { workerId, reqId, name: meta.name, objective, slack, baseBranch, spawnedAt, tokenCap, card, parent: owner });
+  liveWorkers.set(workerId, { workerId, reqId, name: meta.name, objective, slack, baseBranch, baseSha, spawnedAt, tokenCap, card, parent: owner });
   // …and on disk, so a restart does not turn it into a permanent agent.
   const hiredBy: TempHiring['hiredBy'] = owner ? 'agent' : ctx.trigger ? 'trigger' : basename(dirname(filePath)) === 'human' ? 'human' : 'orchestrator';
-  hive.setTemp(workerId, { reqId, spawnedAt, baseBranch, tokenCap, objective, slack, hiredBy, ...(owner ? { parent: owner } : {}), ...(accessFrom ? { accessFrom } : {}) });
+  hive.setTemp(workerId, { reqId, spawnedAt, baseBranch, ...(baseSha ? { baseSha } : {}), tokenCap, objective, slack, hiredBy, ...(owner ? { parent: owner } : {}), ...(accessFrom ? { accessFrom } : {}) });
 
   // Dispatch the objective via the standard inbox path (zero new transport),
   // reusing the autonomous-request preamble so the worker gets the exact Slack
@@ -8817,7 +9049,7 @@ async function processSpawnRequest(filePath: string, ctx: SpawnCtx = {}): Promis
     console.error('[worker] dispatch send failed:', e);
   }
 
-  console.log(`[worker] spawned ${workerId} (cwd=${cwd}, base=${baseBranch}${slack ? ', slack' : ''}${owner ? `, for ${owner}` : ''}${ctx.cloneOf ? `, clone of ${ctx.cloneOf}` : ''})`);
+  console.log(`[worker] spawned ${workerId} (cwd=${cwd}, base=${worktreeBaseLabel(base.branch, base.sha)}${slack ? ', slack' : ''}${owner ? `, for ${owner}` : ''}${ctx.cloneOf ? `, clone of ${ctx.cloneOf}` : ''})`);
   // The agent that asked hears which temp it got (the id to archive it by).
   if (owner) informOwner(owner, `[temp started] ${workerId}`, `${meta.name} (${workerId}) started for your request ${basename(filePath)}. Its done comes back to your inbox; no need to poll.`);
   archiveRequest(filePath, '.done', queueDir);
@@ -8912,6 +9144,7 @@ async function ephemeralWorkerTick(): Promise<void> {
       if (doneAt !== null) {
         // Success: the worker already replied in-thread; just release it.
         rec.releasing = true;
+        markTempReleased(workerId);
         console.log(`[worker] ${workerId} signaled done — releasing`);
         logWork(rec, 'done', { result: workerDoneText(workerId, rec.spawnedAt) });
         // A temp another agent started reports to that agent. Its done usually
@@ -8976,6 +9209,7 @@ async function ephemeralWorkerTick(): Promise<void> {
         } catch (e) { console.error('[worker] cap warning send failed:', e); }
       } else if (stage === 'reap') {
         rec.releasing = true;
+        markTempReleased(workerId);
         console.warn(`[worker] reaping ${workerId} — token cap (${used.toLocaleString()} > ${tokenCap.toLocaleString()})`);
         logWork(rec, 'tokens');
         const root = hive.root();
@@ -8994,6 +9228,7 @@ async function ephemeralWorkerTick(): Promise<void> {
       if (idleMs === undefined) continue; // PTY already gone; teardownPty cleans up
       if (idleMs > idleTimeoutMs) {
         rec.releasing = true;
+        markTempReleased(workerId);
         console.warn(`[worker] reaping idle ${workerId} (${Math.round(idleMs / 60000)}min idle)`);
         logWork(rec, 'idle');
         informOwner(
@@ -9145,6 +9380,7 @@ ipcMain.handle('workers:stop', (_evt, workerId: string): { ok: boolean; error?: 
   if (!rec) return { ok: false, error: 'no such live worker' };
   if (rec.releasing) return { ok: true }; // already stopping
   rec.releasing = true;
+  markTempReleased(workerId);
   console.log(`[worker] manual stop requested for ${workerId}`);
   try { ptyManager.kill(workerPty(rec)); } catch (e) { return { ok: false, error: String(e) }; }
   teardownPty(workerPty(rec));

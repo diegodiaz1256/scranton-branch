@@ -86,7 +86,7 @@ export async function restartAgent(a: Agent, model: string | undefined, opts: Re
     rows = oldEntry.term.rows;
   } catch { /* host not sized yet */ }
 
-  const killed = await window.cth.killPty(a.ptyId);
+  const killed = await window.cth.killPty(a.ptyId, { restart: true });
   // A pty that is ALREADY gone is the state this kill was trying to reach, so
   // it is not a failure. This is the single most common way to arrive at
   // "Restart & Continue": the session died on its own — a crash, or Ctrl-C
