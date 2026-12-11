@@ -462,11 +462,51 @@ export function wslCommand(
  *  floor (absolute path arguments translated), else plain git. Git must run
  *  where the repo lives: a worktree made by Windows git records Windows paths
  *  that git inside Linux cannot follow, and the other way round. */
-export function gitInvocation(cwd: string, args: string[]): { file: string; args: string[]; cwd?: string; distro?: string } {
-  const w = process.platform === 'win32' ? parseWslPath(cwd) : null;
+export function gitInvocation(cwd: string, args: string[], platform: string = process.platform): { file: string; args: string[]; cwd?: string; distro?: string } {
+  const w = platform === 'win32' ? parseWslPath(cwd) : null;
   if (!w) return { file: 'git', args, cwd };
   const mapped = args.map((a) => (/^[A-Za-z]:[\\/]/.test(a) || isWslPath(a) ? toLinuxPath(a, w.distro) ?? a : a));
+  if (gitIsLight(mapped)) {
+    return { file: 'wsl.exe', args: ['-d', w.distro, '--cd', w.linuxPath, '--exec', 'sh', '-c', `${WSL_GIT_PATH}; exec git "$@"`, 'sh', ...mapped], distro: w.distro };
+  }
   return { ...wslCommand(w.distro, w.linuxPath, 'git', mapped), distro: w.distro };
+}
+
+/** PATH for git run without a login shell: the system folders first, then
+ *  where a user's own git helpers usually live (git-lfs from ~/.local/bin or
+ *  Homebrew), then whatever wsl.exe started with. */
+export const WSL_GIT_PATH = 'PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin:/home/linuxbrew/.linuxbrew/bin:$PATH"';
+
+/** git subcommands that run no hook and ask for no credential. */
+const GIT_LIGHT = new Set([
+  'status', 'rev-parse', 'log', 'branch', 'rev-list', 'diff', 'show', 'for-each-ref', 'ls-files', 'cat-file',
+  'symbolic-ref', 'describe', 'show-ref', 'merge-base', 'ls-tree', 'check-ignore', 'blame', 'name-rev',
+  'config', 'add', 'reset', 'rm', 'mv', 'update-index', 'init', 'restore'
+]);
+
+/**
+ * Can this git call skip the login shell (`bash -lc` + nvm & co, WSL_PRELUDE)?
+ * That shell costs ~100 ms on every call, and the git panels poll git every
+ * 4 s. Only a call that may run a hook (commit, checkout, merge, push…) or a
+ * credential helper (fetch, push, pull…) needs the user's full setup: a husky
+ * hook needs node from nvm. A commit with hooks off (`-c core.hooksPath=/dev/null`,
+ * the hive's own commits) runs none.
+ */
+export function gitIsLight(args: string[]): boolean {
+  let hooksOff = false;
+  let i = 0;
+  for (; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-c' || a === '-C') {
+      if (a === '-c' && /^core\.hooksPath=\/dev\/null$/i.test(args[i + 1] ?? '')) hooksOff = true;
+      i++;
+      continue;
+    }
+    if (!a.startsWith('-')) break;
+  }
+  const sub = args[i];
+  if (!sub) return false;
+  return GIT_LIGHT.has(sub) || (sub === 'commit' && hooksOff);
 }
 
 /** `wsl.exe -l -q` prints UTF-16LE with NULs and a BOM: decode and split. */
