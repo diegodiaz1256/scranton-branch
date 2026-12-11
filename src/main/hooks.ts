@@ -28,10 +28,11 @@ import { parseRateLimits, type RateLimits } from '../shared/rateLimits';
 import { WEB_FETCH_HINT, webFetchFailed } from '../shared/browsePage';
 import { rosterSignature } from '../shared/tokenDiet';
 import { callWrittenFiles, guardToolCall } from '../shared/toolGuard';
+import { HOOK_MAX_FRAME_BYTES } from '../shared/hookOffline';
 import { homedir } from 'node:os';
 
 /** Maximum JSON payload bytes in one newline-delimited hook frame. */
-const MAX_HOOK_FRAME_BYTES = 256 * 1024;
+const MAX_HOOK_FRAME_BYTES = HOOK_MAX_FRAME_BYTES; // the shims skip asking with a larger one (hookOffline.ts)
 
 interface HookPayload {
   /** Ownership probe from ensureListening(): answered with { pong, instance }, never a hook. */
