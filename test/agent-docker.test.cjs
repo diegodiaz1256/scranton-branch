@@ -67,7 +67,7 @@ test('merged with an existing network block (the broker), never for a strictAllo
 test('bubblewrap: the socket under /dev/null unless allowed', () => {
   const sock = '/run/docker.sock';
   const hidden = bwrapArgs({ writable: [], home: '/home/u', hideFiles: [sock] }, (p) => p === sock);
-  const devnull = hidden.flatMap((a, i) => (a === '--ro-bind' && hidden[i + 1] === '/dev/null' ? [hidden[i + 2]] : []));
+  const devnull = hidden.flatMap((a, i) => (a === '--ro-bind-try' && hidden[i + 1] === '/dev/null' ? [hidden[i + 2]] : []));
   assert.deepEqual(devnull, [sock]);
   const open = bwrapArgs({ writable: [], home: '/home/u', hideFiles: [] }, (p) => p === sock);
   assert.ok(!open.includes(sock));

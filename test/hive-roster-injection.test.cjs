@@ -83,6 +83,46 @@ test('the roster line carries the whole floor and its state', async (t) => {
   assert.ok(line.length < 1200, `too long for a 3-agent floor: ${line.length} chars`);
 });
 
+test('an inbox backlog says since when its oldest message waits, as a stable absolute time', async (t) => {
+  const { hive } = await floor(t);
+  const { unreadSinceLabel } = loadTs('src/main/hive.ts');
+  const since = Date.now() - 2 * 3600_000;
+  hive.writeFleetSnapshot({
+    ts: Date.now(),
+    agents: [{ id: 'jim-1', name: 'Jim', role: 'agent', breaker: 'ok', lastActiveSecAgo: 5, inboxBacklog: 7,
+      inboxUnreadSince: new Date(since).toISOString() }]
+  });
+  const line = hive.rosterContext();
+  assert.ok(line.includes(`inbox 7, unread since ${unreadSinceLabel(since)}`), line);
+  assert.equal(hive.rosterContext(), line, 'the same backlog reads the same later');
+
+  const at = new Date(2026, 11, 10, 14, 3).getTime();
+  assert.equal(unreadSinceLabel(at, new Date(2026, 11, 10, 18, 0).getTime()), '14:03');
+  assert.equal(unreadSinceLabel(at, new Date(2026, 11, 11, 9, 0).getTime()), '2026-12-10 14:03');
+});
+
+test('inboxStatsAsync dates the oldest message by its minted id, else by its file time', async (t) => {
+  const { hive, home } = await floor(t);
+  const { messageIdTime } = loadTs('src/main/hive.ts');
+  assert.equal(messageIdTime('2026-12-10T10-00-01-500Z-0000-aa.json'), Date.parse('2026-12-10T10:00:01.500Z'));
+  assert.equal(messageIdTime('msg-1.json'), null);
+  assert.deepEqual(await hive.inboxStatsAsync('jim-1'), { count: 0, oldestMs: null });
+  const inbox = path.join(home, 'hive', 'agents', 'jim-1', 'inbox');
+  const put = (name) => fs.writeFileSync(path.join(inbox, name), '{}', 'utf8');
+  put('2026-12-10T10-00-02-000Z-0000-bb.json');
+  put('2026-12-10T10-00-01-000Z-0000-aa.json');
+  // A file time far in the future must not matter for a stamped name.
+  const future = new Date('2030-01-01T00:00:00Z');
+  fs.utimesSync(path.join(inbox, '2026-12-10T10-00-01-000Z-0000-aa.json'), future, future);
+  let stats = await hive.inboxStatsAsync('jim-1');
+  assert.deepEqual(stats, { count: 2, oldestMs: Date.parse('2026-12-10T10:00:01.000Z') });
+  put('hand-written.json');
+  const old = new Date('2026-01-01T00:00:00Z');
+  fs.utimesSync(path.join(inbox, 'hand-written.json'), old, old);
+  stats = await hive.inboxStatsAsync('jim-1');
+  assert.deepEqual(stats, { count: 3, oldestMs: old.getTime() });
+});
+
 test('each agent line carries its live context-window occupancy (ctx NN%)', async (t) => {
   const { hive, fire } = await floor(t);
   snapshot(hive);

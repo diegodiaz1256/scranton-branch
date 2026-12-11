@@ -25,14 +25,25 @@ test('a temp that wrote notes keeps only its memory', (t) => {
   assert.deepEqual(fs.readdirSync(dir), ['memory.md']);
 });
 
-test('an empty memory template goes with the folder', (t) => {
+// The folder stays, empty: running agents have it in their sandbox's
+// denyWrite, and a missing path there is a placeholder race on every Bash
+// call (hive.ts otherAgentDirs).
+test('an empty memory template goes; the folder stays, empty', (t) => {
   const dir = scratch(t, '# Memory\n\n_One dated bullet each._\n\n## Findings\n\n## Log\n');
   clearWorkerScratch(dir);
-  assert.equal(fs.existsSync(dir), false);
+  assert.ok(fs.statSync(dir).isDirectory());
+  assert.deepEqual(fs.readdirSync(dir), []);
 });
 
-test('no memory at all: the folder goes', (t) => {
+test('no memory at all: everything goes but the folder', (t) => {
   const dir = scratch(t);
   clearWorkerScratch(dir);
-  assert.equal(fs.existsSync(dir), false);
+  assert.ok(fs.statSync(dir).isDirectory());
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test('a folder already gone is no error', (t) => {
+  const dir = scratch(t);
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.doesNotThrow(() => clearWorkerScratch(dir));
 });

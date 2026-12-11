@@ -56,14 +56,18 @@ test('an agy agent is wrapped where bubblewrap runs, with Claude\'s writable set
   const project = path.join(home, 'project');
   fs.mkdirSync(project);
   const hive = agyHive(home, true);
+  // Native Linux puts the hook socket in the hive root (Windows: a named
+  // pipe): the same here on every platform.
+  hive.sockPath = () => path.join(home, 'hive', 'hooks.sock');
   const inj = await hive.ensureAgent({ id: 'agy-1', name: 'Angela', provider: 'antigravity', cwd: project }, { extraWritableDirs: [path.join(home, 'palace')] });
   assert.equal(inj.osSandbox, 'app');
   assert.equal(inj.wrapCommand, undefined, 'plain bwrap');
   const binds = pairs(inj.wrap, '--bind-try');
-  for (const d of [path.join(home, 'hive', 'agents', 'agy-1'), path.join(home, 'hive'), path.join(home, 'palace'), project, path.join(home, '.gemini', 'antigravity-cli')]) {
+  for (const d of [path.join(home, 'hive', 'agents', 'agy-1'), path.join(home, 'hive', 'research'), path.join(home, 'hive', 'lists'), path.join(home, 'palace'), project, path.join(home, '.gemini', 'antigravity-cli')]) {
     assert.ok(binds.includes(lin(d)), `${d} writable`);
   }
   assert.ok(!binds.includes(lin(home)), 'not the whole home');
+  assert.ok(!binds.includes(lin(path.join(home, 'hive'))), 'not the hive root (agent-dir-isolation.test.cjs)');
   const ro = pairs(inj.wrap, '--ro-bind-try');
   assert.equal(ro[0], lin(path.join(home, 'hive', 'agents')), 'the other agents folders are read-only');
   for (const c of [path.join(home, 'hive', 'bin'), path.join(home, '.gemini', 'antigravity-cli', 'hooks.json')]) assert.ok(ro.includes(lin(c)), `${c} read-only`);

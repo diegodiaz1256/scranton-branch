@@ -4,7 +4,7 @@
  * Lives under `<harnessHome>/hive/` as a single git repo that ONLY this main
  * process commits to (agents never call git — they just write files). See
  * HIVE.md for the full design. Responsibilities:
- *   - per-agent workspace (identity.md, memory.md, inbox/, outbox/, cursor.json)
+ *   - per-agent workspace (identity.md, memory.md, inbox/, outbox/)
  *   - hive identity (registry.json: id/role/cwd/session — what agents read),
  *     separate from the UI floor roster (`<harnessHome>/roster.json`)
  *   - shared blackboard (board.md), task ledger, and an append-only event log (log.jsonl)
@@ -41,6 +41,7 @@ import {
   type AgentProvider
 } from '../shared/agentProvider';
 import { MCP_CATALOG } from '../shared/mcpCatalog';
+import { CODEX_HOME_FOREIGN, ensureGuardedFiles, OFFICE_GUARDED_FILES, ownFolder, removeNoFollow, writeOwnFile } from './sandboxGuardedFiles';
 import { GENERATED_DOC_NOTICE, PROTOCOL_DIR, protocolFiles } from './protocolDocs';
 import { connectionsPromptLine, envPromptLine, type PromptConnection } from '../shared/agentConnections';
 import type { Access } from '../shared/connectionAccess';
@@ -74,7 +75,7 @@ import { HOOK_OFFLINE_JS } from '../shared/hookOffline';
 import { MD_LISTS_MCP } from './listsMcp';
 import { bothEnv } from '../shared/envName';
 import { withToolAliases } from './agentBinAliases';
-import { liveNamesakes, similarLive, supersededArchived } from './namesakes';
+import { similarLive, successorOf, supersededArchived } from './namesakes';
 
 /** The subset of HarnessConfig the hive consumes for the default-MCP merge.
  *  Kept as a local shape so hive.ts never imports the foundation-owned config
@@ -116,6 +117,12 @@ export interface HiveMessage {
    *  overwrite, another message in the recipient's inbox); this keeps the
    *  agent's own label for its threading. */
   agent_id_hint?: string;
+  /** A message this one replaces (an earlier one from the same sender, e.g. a
+   *  correction or a cancel). If the recipient has not handled it yet, the
+   *  router files the old one under inbox/.done/ (marked `superseded_by`). */
+  supersedes?: string;
+  /** Set by the router on a message it filed because a later one replaced it. */
+  superseded_by?: string;
 }
 
 /** One hive message reshaped for the voice read-layer (`hive:messages`): the
@@ -368,12 +375,60 @@ function sleepSync(ms: number): void {
 }
 
 /** Filesystem- and sort-safe timestamp, e.g. 2026-05-30T14-03-11-123Z. */
-function stamp(): string {
-  return new Date().toISOString().replace(/[:.]/g, '-');
+function stamp(ms = Date.now()): string {
+  return new Date(ms).toISOString().replace(/[:.]/g, '-');
 }
 
 function shortRand(): string {
   return randomBytes(3).toString('hex');
+}
+
+/** Last millisecond a message id was minted at, and the sequence within it. */
+let lastIdMs = 0;
+let idSeq = 0;
+
+/**
+ * A new message id that sorts in the order ids were minted: the time (never
+ * going backwards in this process, even if the clock does), then a fixed-width
+ * sequence within that millisecond, then a random tail against another process
+ * minting in the same millisecond. A random tiebreak alone let two messages
+ * routed in the same millisecond sort in either order, so an agent reading its
+ * inbox by name could take a later "cancel X" before the "do X" it cancels.
+ */
+export function nextMessageId(now = Date.now()): string {
+  const ms = Math.max(now, lastIdMs);
+  idSeq = ms === lastIdMs ? idSeq + 1 : 0;
+  lastIdMs = ms;
+  return `${stamp(ms)}-${idSeq.toString(36).padStart(4, '0')}-${shortRand()}`;
+}
+
+/** A roster time for the oldest unread message: local "HH:MM" today, else
+ *  "YYYY-MM-DD HH:MM". */
+export function unreadSinceLabel(ms: number, now = Date.now()): string {
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, '0');
+  const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+  return d.toDateString() === new Date(now).toDateString()
+    ? hm
+    : `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${hm}`;
+}
+
+/** When a router-minted message id (or its file name) was minted, epoch ms;
+ *  null for a name that does not start with the stamp. */
+export function messageIdTime(name: string): number | null {
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z/.exec(name);
+  if (!m) return null;
+  const t = Date.parse(`${m[1]}T${m[2]}:${m[3]}:${m[4]}.${m[5]}Z`);
+  return Number.isFinite(t) ? t : null;
+}
+
+/**
+ * Outbox files in the order they were written: by modification time, then by
+ * name (an agent that writes several in one go usually numbers them). readdir
+ * order is the file system's, not the sender's.
+ */
+export function sendOrder<T extends { name: string; mtimeMs: number }>(files: ReadonlyArray<T>): T[] {
+  return [...files].sort((a, b) => (a.mtimeMs - b.mtimeMs) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
 /** Non-memory files `mempalace mine` must not ingest (Claude Code hooks config,
@@ -393,6 +448,11 @@ function shortRand(): string {
 /** Proxy-bridge sidecar bind attempts per spawn, and the pause before each retry. */
 const PROXY_BIND_ATTEMPTS = 3;
 const PROXY_BIND_BACKOFF_MS = [250, 750];
+
+/** Hive folders every agent writes besides its own (HiveManager
+ *  sandboxWritableDirs): deliverables (research/, hire manifests in
+ *  research/hires/ included) and the human's lists. */
+const SHARED_HIVE_DIRS: readonly string[] = ['research', 'lists'];
 
 const MINE_IGNORE_LINES = ['settings.json', 'cursor.json', 'inbox/', 'outbox/', '.codex/'];
 
@@ -1073,7 +1133,7 @@ export class HiveManager {
     // committed on every change — a secret written there would be permanent.
     // log.jsonl gets the structured, non-sensitive fields; the dump stays local.
     // usage-alerts.json: which usage-window notices were sent (usageAlerts.ts).
-    const want = ['fleet.json', 'hooks.sock', 'cost-ledger.jsonl', 'crashes/', '.DS_Store', '.mcp.json', 'usage-alerts.json'];
+    const want = ['fleet.json', 'hooks.sock', 'cost-ledger.jsonl', 'crashes/', '.DS_Store', '.mcp.json', '**/.claude/launch.json', 'usage-alerts.json'];
     let lines: string[] = [];
     if (existsSync(gitignore)) { try { lines = readFileSync(gitignore, 'utf8').split('\n'); } catch { lines = []; } }
     const missing = want.filter((w) => !lines.includes(w));
@@ -1087,11 +1147,9 @@ export class HiveManager {
     // mount ("bwrap: Can't get type of source …/hive/.mcp.json"). With the file
     // in place the sandbox mounts it read-only and never creates or removes it.
     // It declares no servers; agents get theirs through --mcp-config.
-    const mcpJson = join(root, '.mcp.json');
-    // An empty one is a placeholder a sandbox left behind: fill it in.
-    let mcpSize = -1;
-    try { mcpSize = statSync(mcpJson).size; } catch { /* missing */ }
-    if (mcpSize <= 0) { try { writeFileSync(mcpJson, '{ "mcpServers": {} }\n', 'utf8'); } catch { /* next bootstrap */ } }
+    // An empty one is a placeholder a sandbox left behind: filled in. The same
+    // for the other files the sandbox guards (sandboxGuardedFiles.ts).
+    ensureGuardedFiles(root, OFFICE_GUARDED_FILES);
 
     // The hook shim: a dumb pipe between a `claude` hook and our UDS. Refreshed
     // on every bootstrap so it tracks code changes.
@@ -1336,9 +1394,7 @@ export class HiveManager {
       // Sections the Memory screen shows per project (shared/memorySections.ts).
       writeFileSync(memory, memoryTemplate(meta.name, meta.id, this.projectTypeOf(meta.cwd)), 'utf8');
     }
-    ensureMineIgnore(dir); // keep settings.json / cursor / messages out of mempalace's index
-    const cursor = join(dir, 'cursor.json');
-    if (!existsSync(cursor)) this.writeJson(cursor, { lastProcessed: null });
+    ensureMineIgnore(dir); // keep settings.json / messages out of mempalace's index
 
     // upsert registry — spread the PRIOR entry first so a respawn preserves
     // fields the spawn `meta` doesn't carry, above all `sessionId`. Without this,
@@ -1535,9 +1591,10 @@ export class HiveManager {
               preArgs.push('--dangerously-bypass-hook-trust');
               // Auto mode keeps codex's OS sandbox (`-a never -s workspace-write`,
               // agentProvider.ts). workspace-write only covers cwd, so the agent
-              // folder (inbox/.done, memory.md, outbox) and the shared hive root
-              // (research deliverables, the board for god) are added as extra
-              // writable roots. Harmless outside auto mode.
+              // folder (inbox/.done, memory.md, outbox) and the shared hive
+              // folders (research deliverables, lists; the whole root for god,
+              // its board) are added as extra writable roots
+              // (sandboxWritableDirs). Harmless outside auto mode.
               for (const d of this.sandboxWritableDirs(meta, dir, root, opts.extraWritableDirs)) preArgs.push('--add-dir', d);
             }
             else if (desc.shim === 'pi') {
@@ -1715,8 +1772,10 @@ export class HiveManager {
       const settingsPath = join(dir, 'settings.json');
       const requireSandbox = await this.sandboxAvailable();
       const creds = this.credentialHomePaths(opts.lockdown ? [] : opts.exposeCredentials);
+      // Placeholders are bubblewrap's (Linux, a WSL floor): only where it runs.
+      if (requireSandbox && !opts.lockdown && !unsandboxed) this.guardSharedDirs(root, [...SHARED_HIVE_DIRS.map((d) => this.sharedHiveDir(root, d)).filter((d): d is string => !!d), ...(opts.extraWritableDirs ?? [])]);
       const settings = this.hookSettings(shim, opts.theme, opts.lockdown ? custodianWriteRoots(dir, opts.vaults ?? []) : this.sandboxWritableDirs(meta, dir, root, opts.extraWritableDirs), requireSandbox || !!opts.lockdown, opts.brokerUrl, [...(opts.denyDirs ?? []), ...this.keyHomeDirs(), ...creds.dirs], !!opts.lockdown,
-        { now: this.controlPathsNow(root, meta.cwd), patterns: this.controlPaths(root, meta.cwd) }, creds.files) as { sandbox?: unknown };
+        { now: this.controlPathsNow(root, meta.cwd, [settingsPath]), patterns: this.controlPaths(root, meta.cwd) }, creds.files, this.otherAgentDirs(root, dir, meta.cwd)) as { sandbox?: unknown };
       // Run without sandbox: off, said outright (a project's settings cannot
       // turn it back on for it either). Its permission rules stay.
       if (unsandboxed) settings.sandbox = { enabled: false };
@@ -2055,12 +2114,23 @@ export class HiveManager {
   }
 
   /** controlPaths with `*` spelled out for every agent folder there is now:
-   *  the sandbox's denyWrite takes real paths only. */
-  private controlPathsNow(root: string, cwd?: string): string[] {
+   *  the sandbox's denyWrite takes real paths only.
+   *  In the agents' folders, only the files that exist (or that this spawn is
+   *  about to write: `writing`). For a missing one, Claude Code's sandbox
+   *  creates an empty placeholder on every Bash call, mounts it read-only and
+   *  removes it afterwards. Every agent listed every other agent's control
+   *  files, so one agent's cleanup deleted the placeholder another agent's
+   *  bubblewrap was about to mount ("bwrap: Can't get type of source
+   *  …/agents/<id>/.gemini-hive") and that Bash call failed. A missing control
+   *  stays refused by the Edit(...) rules and the path guard, which take the
+   *  patterns (controlPaths). */
+  private controlPathsNow(root: string, cwd?: string, writing: string[] = []): string[] {
     let ids: string[] = [];
     try { ids = readdirSync(join(root, 'agents'), { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch { /* none yet */ }
     const star = `${sep}*${sep}`;
-    return this.controlPaths(root, cwd).flatMap((p) => p.includes(star) ? ids.map((id) => p.replace(star, `${sep}${id}${sep}`)) : [p]);
+    return this.controlPaths(root, cwd).flatMap((p) => p.includes(star)
+      ? ids.map((id) => p.replace(star, `${sep}${id}${sep}`)).filter((q) => writing.includes(q) || existsSync(q))
+      : [p]);
   }
 
   /** Claude Code settings that route every relevant hook through the shim.
@@ -2068,14 +2138,110 @@ export class HiveManager {
    *  bundle is NOT here: see the --mcp-config note in ensureAgent.) */
   /**
    * Directories a sandboxed agent may write BESIDES its cwd: its own agent
-   * folder (hive housekeeping) and the hive root (research deliverables; the
-   * board and tasks.json for god; outbox delivery is done by main, not the agent).
-   * This is what lets auto mode keep the OS sandbox on — the old full-bypass
-   * posture existed only because these paths sit outside the project cwd.
+   * folder (hive housekeeping, its outbox; delivery is done by main, not the
+   * agent), the hive's shared folders (SHARED_HIVE_DIRS: research
+   * deliverables, the human's lists) and the extra dirs (the palace, its own
+   * vault). This is what lets auto mode keep the OS sandbox on — the old
+   * full-bypass posture existed only because these paths sit outside the
+   * project cwd.
+   *
+   * NOT the hive root: from there a shell could write into any other agent's
+   * folder (its .claude/skills, memory.md, identity.md), which that agent then
+   * loads and runs with its own rights. An allowlist, so the folder of an
+   * agent hired after this one started is out of reach too.
+   *
+   * The orchestrator keeps the root: it is the scribe of board.md and
+   * tasks.json (files at the root, where its Bash edits need the folder), and
+   * its queues spawn-requests/ and archive-requests/ sit there. The other
+   * agents' folders are denied to it one by one (otherAgentDirs), which only
+   * covers the ones that exist when it starts (Claude Code only: Codex has no
+   * denyWrite, so a Codex orchestrator still writes every agent's folder).
+   * Known limits, on purpose: it can still swap research/ or lists/ for a
+   * link between two of a worker's spawns or Bash calls (checked at spawn
+   * only, sharedHiveDir), and an agent hired after it started is writable
+   * to it (its .claude/skills, memory.md) until it restarts.
+   *
+   * The shared folders are created here: the sandbox cannot let an agent
+   * create one in a root it may not write. Each gets the inert .mcp.json the
+   * root has (ensureHive says why: without it every agent's bubblewrap races
+   * on a placeholder there); the hive's .gitignore already covers it.
    */
   private sandboxWritableDirs(meta: AgentMeta, dir: string, root: string, extra?: string[]): string[] {
-    const out = [dir, root, ...(extra ?? [])].filter((d) => typeof d === 'string' && d.length > 0);
+    const shared = meta.isGod ? [root] : SHARED_HIVE_DIRS.map((d) => this.sharedHiveDir(root, d)).filter((d): d is string => !!d);
+    const out = [dir, ...shared, ...(extra ?? [])].filter((d) => typeof d === 'string' && d.length > 0);
     return Array.from(new Set(out));
+  }
+
+  /**
+   * <root>/<name> as a real folder of the hive, made if missing, or null.
+   * Whoever may write the hive root (the orchestrator, an agent started in
+   * the office) could swap it for a link (`ln -s ~ lists`): every worker's
+   * sandbox would then bind and write where it points. A link or junction is
+   * removed without following it and the folder made again; anything else
+   * that is not a folder inside the root is left out of the writable set.
+   * Its .mcp.json likewise: written only as a plain file of our own.
+   */
+  private sharedHiveDir(root: string, name: string): string | null {
+    const d = join(root, name);
+    const dropLink = (p: string): void => {
+      try { if (lstatSync(p).isSymbolicLink()) { try { unlinkSync(p); } catch { rmSync(p, { force: true }); } } } catch { /* missing */ }
+    };
+    try {
+      dropLink(d);
+      mkdirSync(d, { recursive: true });
+      if (!lstatSync(d).isDirectory()) return null;
+      const fold = (p: string): string => process.platform === 'win32' ? p.toLowerCase() : p;
+      if (fold(realpathSync(d)) !== fold(join(realpathSync(root), name))) return null;
+      const mcpJson = join(d, '.mcp.json');
+      dropLink(mcpJson);
+      let size = -1;
+      try { const s = lstatSync(mcpJson); size = s.isFile() ? s.size : 1; } catch { /* missing */ }
+      if (size === 0 || size === -1) { try { writeFileSync(mcpJson, '{ "mcpServers": {} }\n', { encoding: 'utf8', flag: 'w' }); } catch { /* next spawn */ } }
+      return d;
+    } catch { return null; }
+  }
+
+  /**
+   * The other agents' folders that exist now: read-only to this agent's
+   * sandboxed shell (denyWrite) and refused to its Edit/Write tools. Needed
+   * where its writable set still holds the hive root: the orchestrator's, and
+   * any agent whose cwd is the office or the hive (Claude Code's sandbox
+   * always lets the cwd be written). Existing folders only: a missing path in
+   * denyWrite makes the sandbox put a placeholder there. An agent hired later
+   * is not in the list of one already running (an allowlist covers it for
+   * everyone else, sandboxWritableDirs). A folder that holds this agent's cwd
+   * (a worker started in an agent's folder) is its workplace and stays open.
+   */
+  private otherAgentDirs(root: string, dir: string, cwd?: string): string[] {
+    let ids: string[] = [];
+    try { ids = readdirSync(join(root, 'agents'), { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch { /* none yet */ }
+    const key = (p: string): string => { const r = resolve(p); return process.platform === 'win32' ? r.toLowerCase() : r; };
+    const holds = (folder: string, p: string): boolean => { const a = key(p); const b = key(folder); return a === b || a.startsWith(b.endsWith(sep) ? b : b + sep); };
+    return ids.map((id) => join(root, 'agents', id)).filter((d) => key(d) !== key(dir) && !(cwd && holds(d, cwd)));
+  }
+
+  /** Real files where Claude Code's sandbox would otherwise put placeholders
+   *  (sandboxGuardedFiles.ts), in the office's own folders that agents share:
+   *  the hive root, its shared folders (research/, lists/: checked by
+   *  sharedHiveDir first, so a link there is never written through) and the
+   *  extra writable folders (the palace).
+   *
+   *  Known limits, on purpose:
+   *  - Nothing is written into a project checkout, an agent's worktree
+   *    included: a worktree's .git/info/exclude is the repository's shared
+   *    one, so excluding an .mcp.json there would hide the human's own in
+   *    their main checkout. A worktree keeps the race between one agent's
+   *    parallel Bash calls.
+   *  - Agents that share a cwd without a worktree still share the sandbox's
+   *    placeholders there: <cwd>/.mcp.json, .claude/launch.json and
+   *    .claude/settings*.json. The last two stay in denyWrite even when
+   *    missing (controlPaths): a settings.local.json an agent wrote would widen
+   *    the next session's sandbox, so that race is the price of security.
+   *  - An agent started before this ran keeps its old settings (and denyWrite
+   *    list) until it is restarted. */
+  private guardSharedDirs(root: string, extra: string[] = []): void {
+    ensureGuardedFiles(root, OFFICE_GUARDED_FILES);
+    for (const d of extra) if (typeof d === 'string' && d.length > 0) ensureGuardedFiles(d, OFFICE_GUARDED_FILES);
   }
 
   /** Office skills (shared/skillRequests.ts): <hive>/skills/office.json, the
@@ -2188,13 +2354,18 @@ export class HiveManager {
     return p;
   }
 
-  private hookSettings(shim: string, theme?: 'light' | 'dark', writableDirs: string[] = [], requireSandbox = false, brokerUrl?: string, denyDirs: string[] = [], onlyBroker = false, controls: { now: string[]; patterns: string[] } = { now: [], patterns: [] }, denyFiles: string[] = []): unknown {
+  private hookSettings(shim: string, theme?: 'light' | 'dark', writableDirs: string[] = [], requireSandbox = false, brokerUrl?: string, denyDirs: string[] = [], onlyBroker = false, controls: { now: string[]; patterns: string[] } = { now: [], patterns: [] }, denyFiles: string[] = [], otherAgents: string[] = []): unknown {
     // The office's controls (controlPaths): read-only for the sandboxed shell
     // (real paths: denyWrite takes no `*`), and Edit/Write refused by rule
     // (patterns, so an agent hired later is covered; the rule also follows a
     // symlink to them). Verified on claude 2.1.310 in bypass mode.
     const slash = (p: string) => this.forAgent(p).replace(/\\/g, '/');
-    const controlDeny = this.winAgents() ? [] : controls.patterns.map((p) => `Edit(/${slash(p)}${/[\\/](?:bin|\.gemini-hive|extensions|plugins?)$/.test(p) ? '/**' : ''})`);
+    const controlDeny = this.winAgents() ? [] : controls.patterns.map((p) => `Edit(/${slash(p)}${/[\\/](?:bin|\.gemini-hive|extensions|plugins?|tools?|skills|prompts|rules|packages)$/.test(p) ? '/**' : ''})`);
+    // The other agents' folders (otherAgentDirs): the same two layers, so
+    // nothing this agent writes lands in another's .claude/skills, memory.md
+    // or identity.md for that agent to load with its own rights.
+    const agentsDeny = this.winAgents() ? [] : otherAgents.map((d) => `Edit(/${slash(d)}/**)`);
+    const denyWrite = [...controls.now, ...otherAgents];
     // The sandbox gives Bash its own network: the app's loopback broker is
     // reachable only through the sandbox proxy, and only where allowed. The
     // hive's commands (sb-api, sb-run, sb-browse) go through that proxy
@@ -2258,7 +2429,7 @@ export class HiveManager {
               allowUnsandboxedCommands: false,
               filesystem: {
                 allowWrite: writableDirs,
-                ...(controls.now.length ? { denyWrite: controls.now } : {}),
+                ...(denyWrite.length ? { denyWrite } : {}),
                 ...(denyDirs.length || denyFiles.length ? { denyRead: [...denyDirs, ...denyFiles] } : {})
               },
               ...(onlyBroker
@@ -2268,8 +2439,8 @@ export class HiveManager {
             permissions: {
               additionalDirectories: writableDirs,
               // Single files (~/.netrc, ~/.npmrc…) by their own path.
-              ...(denyDirs.length || denyFiles.length || controlDeny.length
-                ? { deny: [...denyDirs.flatMap((d) => ['Read', 'Edit'].map((t) => `${t}(/${d.replace(/\\/g, '/')}/**)`)), ...denyFiles.flatMap((f) => ['Read', 'Edit'].map((t) => `${t}(/${f.replace(/\\/g, '/')})`)), ...controlDeny] }
+              ...(denyDirs.length || denyFiles.length || controlDeny.length || agentsDeny.length
+                ? { deny: [...denyDirs.flatMap((d) => ['Read', 'Edit'].map((t) => `${t}(/${d.replace(/\\/g, '/')}/**)`)), ...denyFiles.flatMap((f) => ['Read', 'Edit'].map((t) => `${t}(/${f.replace(/\\/g, '/')})`)), ...controlDeny, ...agentsDeny] }
                 : {})
             }
           }
@@ -2647,35 +2818,6 @@ export class HiveManager {
     for (const id of [...this.proxyChildren.keys()]) this.stopProxyBridge(id);
   }
 
-  /**
-   * Drain an agent's inbox for the Stop hook. Returns whether to block-to-continue
-   * and the message text to feed back. Uses the per-agent cursor so a message is
-   * surfaced exactly once (no infinite loop).
-   */
-  drainForStop(agentId: string): { block: boolean; reason?: string } {
-    const dir = this.agentDir(agentId);
-    if (!existsSync(dir)) return { block: false };
-    const cursorPath = join(dir, 'cursor.json');
-    const cursor = this.readJson<{ lastProcessed: string | null }>(cursorPath, { lastProcessed: null });
-    const fresh = this.inbox(agentId)
-      .filter((m) => !cursor.lastProcessed || m.id > cursor.lastProcessed)
-      .sort((a, b) => (a.id < b.id ? -1 : 1));
-    if (fresh.length === 0) return { block: false };
-
-    cursor.lastProcessed = fresh[fresh.length - 1].id;
-    this.atomicWriteJson(cursorPath, cursor);
-    this.appendLog({ kind: 'drain', agentId, count: fresh.length });
-
-    const lines = fresh.map((m) => `- [from ${m.from}, ${m.act}] ${m.subject}: ${m.body}`).join('\n');
-    const reason = [
-      `You have ${fresh.length} new hive message(s) in your inbox. Address them before finishing:`,
-      lines,
-      // Native separators (join, not string-concatenated `/`) so a Windows agent is
-      // handed a path its own shell/tools accept, not `C:\…\agents\god/inbox/`.
-      `Open the files in ${join(dir, 'inbox')} for full detail, act on each, then move handled ones to ${join(dir, 'inbox', '.done')}. Reply via your outbox if a message requires it.`
-    ].join('\n');
-    return { block: true, reason: this.forAgent(reason) };
-  }
 
   // — agent-facing text —
 
@@ -2888,7 +3030,7 @@ export class HiveManager {
       browserLine,
       '',
       'HIVE PROTOCOL — follow it every task:',
-      `1. At the START of a task, read ${inDir('memory.md')} and EVERY file in ${inDir('inbox')} (messages other agents sent you). After handling an inbox message, move its file into ${inDir('inbox', '.done')}.${meta.isGod ? '' : ` ${inDir('handoff.md')}, when it exists, is your own note from a previous session: read it at the start of a session (the inbox and the task board win where they disagree).`}`,
+      `1. At the START of a task, read ${inDir('memory.md')} and EVERY file in ${inDir('inbox')} (messages other agents sent you), oldest first: list it with \`ls\`, since Glob/Grep skip it. A later message that contradicts an earlier one wins, and a cancel never undoes finished or approved work without asking the sender. After handling an inbox message, move its file into ${inDir('inbox', '.done')}.${meta.isGod ? '' : ` ${inDir('handoff.md')}, when it exists, is your own note from a previous session: read it at the start of a session (the inbox and the task board win where they disagree).`}`,
       `2. Record durable knowledge in ${inDir('memory.md')}, one dated bullet each, ${memoryInstruction(this.projectTypeOf(meta.cwd))}. Correct or remove a bullet when it stops being true: people read this per project, and stale facts mislead the next agent.`,
       `3. To ask another agent for something or share information, write ONE message JSON into ${inDir('outbox')} (schema: ${inRoot(PROTOCOL_DIR, 'messages.md')}). NEVER write into another agent's folder — the orchestrator delivers your outbox.`,
       meta.isGod
@@ -2932,7 +3074,7 @@ export class HiveManager {
     const act = (partial.act ?? 'inform') as MessageAct;
     // `id` names the inbox FILE, and an agent writes its own outbox: anything
     // but a plain name (`../../x`) would let it write JSON anywhere main can.
-    const safeId = typeof partial.id === 'string' && SAFE_MSG_ID.test(partial.id) ? partial.id : `${stamp()}-${shortRand()}`;
+    const safeId = typeof partial.id === 'string' && SAFE_MSG_ID.test(partial.id) ? partial.id : nextMessageId();
     return {
       id: safeId,
       conversation: partial.conversation ?? `conv-${shortRand()}`,
@@ -2952,8 +3094,40 @@ export class HiveManager {
       hops: Math.max(0, Math.min(typeof partial.hops === 'number' ? partial.hops : 0, HOP_CAP)),
       requires_reply: partial.requires_reply ?? ['request', 'query', 'propose'].includes(act),
       needs_human: partial.needs_human ?? false,
-      created_at: partial.created_at ?? new Date().toISOString()
+      created_at: partial.created_at ?? new Date().toISOString(),
+      ...(typeof partial.supersedes === 'string' && SAFE_MSG_ID.test(partial.supersedes.trim())
+        ? { supersedes: partial.supersedes.trim() } : {})
     };
+  }
+
+  /**
+   * Move `agentId`'s inbox message `msgId` to inbox/.done/, optionally marking
+   * why. Only a plain message id, only when it is still pending, and only when
+   * `from` (if given) sent it. False when nothing moved. Never throws.
+   */
+  private fileInboxMessage(
+    agentId: string,
+    msgId: string,
+    opts: { from?: string; mark?: Partial<HiveMessage>; when?: (msg: HiveMessage) => boolean } = {}
+  ): boolean {
+    if (!SAFE_MSG_ID.test(msgId) || !SAFE_MSG_ID.test(agentId)) return false;
+    const inbox = join(this.agentDir(agentId), 'inbox');
+    const src = join(inbox, `${msgId}.json`);
+    try {
+      if (!existsSync(src)) return false;
+      const msg = JSON.parse(readFileSync(src, 'utf8')) as HiveMessage;
+      if (opts.from && msg.from !== opts.from) return false;
+      if (opts.when && !opts.when(msg)) return false;
+      mkdirSync(join(inbox, '.done'), { recursive: true });
+      const dest = join(inbox, '.done', `${msgId}.json`);
+      if (opts.mark) {
+        this.atomicWriteJson(dest, { ...msg, ...opts.mark });
+        rmSync(src, { force: true });
+      } else {
+        renameSync(src, dest);
+      }
+      return true;
+    } catch { return false; }
   }
 
   /** Atomically deliver a message into a recipient agent's inbox.
@@ -3004,7 +3178,25 @@ export class HiveManager {
     return msg;
   }
 
-  private routeMessage(msg: HiveMessage): void {
+  /**
+   * File the message a routed reply answers, out of the replier's inbox. Only a
+   * reply that closes it: a `done` or `refuse`, or an `inform` answering an
+   * `inform`. An `agree`, a `query` or a `propose` in reply leaves the request
+   * open, and filing it would hide unfinished work from the resume, the wake
+   * watchdog and settleInbox. Only once the reply was delivered somewhere: a
+   * held, bounced or dropped reply answered no one.
+   */
+  private fileAnswered(reply: HiveMessage, delivered: string[]): void {
+    if (!reply.in_reply_to || delivered.length === 0) return;
+    const closes = (orig: HiveMessage): boolean => reply.act === 'done' || reply.act === 'refuse'
+      || (reply.act === 'inform' && orig.act === 'inform');
+    if (this.fileInboxMessage(reply.from, reply.in_reply_to, { when: closes })) {
+      this.appendLog({ kind: 'inbox-filed-on-reply', agentId: reply.from, id: reply.in_reply_to, act: reply.act });
+    }
+  }
+
+  /** Route one message; returns the agents that took it (after any re-route). */
+  private routeMessage(msg: HiveMessage): string[] {
     const reg = this.registry();
     const godId = reg.godId ?? 'god';
     // The hive has no separate human-approval queue — approvals are native to
@@ -3056,8 +3248,10 @@ export class HiveManager {
       if (t !== godId && reg.agents[t]?.archived) {
         const sender = reg.agents[msg.from];
         const tell = !!sender && !sender.archived;
-        const live = liveNamesakes(reg.agents, t);
-        const heir = live.length === 1 && live[0] !== msg.from ? live[0] : undefined;
+        // The recorded successor (supersededBy, followed to a live agent) first,
+        // then a single live namesake.
+        const successor = successorOf(reg.agents, t);
+        const heir = successor.live && successor.live !== msg.from ? successor.live : undefined;
         if (heir) {
           this.appendLog({ kind: 'archived-recipient', from: msg.from, to: t, id: msg.id, act: msg.act, reroutedTo: heir });
           if (tell) {
@@ -3079,6 +3273,9 @@ export class HiveManager {
           this.appendLog({ kind: 'archived-recipient', from: msg.from, to: t, id: msg.id, act: msg.act });
           if (tell) {
             const similar = similarLive(reg.agents, t).filter((k) => k !== msg.from);
+            const heirName = successor.replacedBy
+              ? `"${successor.replacedBy}"${reg.agents[successor.replacedBy]?.archived ? ' (archived too)' : ''}`
+              : '';
             const who = similar.length
               ? `Live agents with a similar name: ${similar.map((k) => `${k} "${reg.agents[k]?.name ?? k}"`).join(', ')}. `
               : 'No live agent has a similar name. ';
@@ -3089,9 +3286,10 @@ export class HiveManager {
               conversation: msg.conversation,
               hops: msg.hops + 1,
               requires_reply: false,
-              subject: `[no one is there to answer — "${t}" is archived] ${msg.subject}`,
+              subject: `[no one is there to answer — "${t}" is archived${heirName ? `, replaced by ${heirName}` : ''}] ${msg.subject}`,
               body: `Your ${msg.act} to ${t} was filed in its inbox, but ${t} has no live terminal (archived), `
                 + `so it will only be read if ${t} is restored or re-hired under the same id. `
+                + (heirName ? `It was replaced by ${heirName}. ` : '')
                 + who
                 + 'If this matters, send it to an agent on the live roster or hire one.'
             }, 'system'));
@@ -3111,11 +3309,11 @@ export class HiveManager {
         } else delivered.push(t);
         continue;
       }
-      // 1d — proxy-tier providers (qwen) CAN receive inbox, but only via a
-      // SYNTHESIZED Stop, which just advances the cursor — the sidecar observes the
-      // CLI's stream and can't inject a drain reason back into its turn. So the real
+      // 1d — proxy-tier providers (qwen) report only a synthesized Stop, and no
+      // hook can carry mail into their turn — the sidecar observes the
+      // CLI's stream and can't inject anything back into its turn. So the real
       // mail rides the terminal work-order path verbatim, exactly like a hookless
-      // provider; the synthesized Stop→drain keeps the cursor in step.
+      // provider.
       const proxyDesc = bridgeOf(reg.agents[t]?.provider);
       if (t !== godId && proxyDesc?.kind === 'proxy' && proxyDesc.inboxDelivery === 'terminal') {
         if (!this.emitTerminalHandoff(msg, t)) {
@@ -3133,17 +3331,41 @@ export class HiveManager {
         this.bounceToGod(msg, godId, `[undeliverable — no agent "${t}" on this floor; check the id against the roster] ${msg.subject}`);
       }
     }
+    // A message that replaces an earlier one from the same sender: where the
+    // earlier one is still unread, file it so it is never acted on. Already
+    // handled? It stays where it is; the recipient sees `supersedes` and the
+    // protocol says how to treat it (never undo finished work unasked).
+    if (msg.supersedes) {
+      for (const t of delivered) {
+        // A router id, or else the sender's own label for it: the label map
+        // (threadRef) is in memory only and capped, so after a restart the
+        // label is looked up in the recipient's inbox (agent_id_hint).
+        const old = existsSync(join(this.agentDir(t), 'inbox', `${msg.supersedes}.json`))
+          ? msg.supersedes
+          : this.inbox(t).find((m) => m.from === msg.from && m.agent_id_hint === msg.supersedes)?.id;
+        if (!old) {
+          this.appendLog({ kind: 'superseded-not-pending', from: msg.from, to: t, ref: msg.supersedes, by: msg.id });
+          continue;
+        }
+        if (this.fileInboxMessage(t, old, { from: msg.from, mark: { superseded_by: msg.id } })) {
+          this.appendLog({ kind: 'superseded', from: msg.from, to: t, id: old, by: msg.id });
+        }
+      }
+    }
     this.appendLog({ kind: 'message', from: msg.from, to: msg.to, act: msg.act, subject: msg.subject, id: msg.id, delivered });
     this.emitMessage(msg, targets);
     // Main-process observer (e.g. the closing-time controller watching for the
     // team's ACKs and the god's COMPLETE). Best-effort, never breaks routing.
-    try { this.routedObserver?.(msg, targets); } catch { /* observer error */ }
+    try { this.routedObserver?.(msg, targets, delivered); } catch { /* observer error */ }
+    return delivered;
   }
 
-  /** Observer invoked for EVERY routed message with its resolved targets.
-   *  Used by main-process features that react to hive traffic (closing time). */
-  private routedObserver: ((msg: HiveMessage, targets: string[]) => void) | null = null;
-  setRoutedObserver(cb: ((msg: HiveMessage, targets: string[]) => void) | null): void {
+  /** Observer invoked for EVERY routed message with its resolved targets and
+   *  the agents that actually took it (after any re-route to a successor).
+   *  Used by main-process features that react to hive traffic (closing time,
+   *  the mid-turn mail note). */
+  private routedObserver: ((msg: HiveMessage, targets: string[], delivered: string[]) => void) | null = null;
+  setRoutedObserver(cb: ((msg: HiveMessage, targets: string[], delivered: string[]) => void) | null): void {
     this.routedObserver = cb;
   }
 
@@ -3242,79 +3464,91 @@ export class HiveManager {
     const agentsDir = join(root, 'agents');
     if (!existsSync(agentsDir)) return 0;
     let routed = 0;
+    // Every pending outbox file on the floor, routed oldest first. Ids are
+    // minted as each one is routed (nextMessageId), so this order is the order
+    // they sort in every recipient's inbox: a sender's "cancel X" can never
+    // overtake its "do X", whichever folder or name the file system lists first.
+    const pending: Array<{ id: string; outbox: string; name: string; mtimeMs: number }> = [];
     for (const id of readdirSync(agentsDir)) {
       const outbox = join(agentsDir, id, 'outbox');
       if (!existsSync(outbox)) continue;
-      for (const f of readdirSync(outbox)) {
-        if (!f.endsWith('.json')) continue;
-        const full = join(outbox, f);
+      for (const name of readdirSync(outbox)) {
+        if (!name.endsWith('.json')) continue;
+        let mtimeMs = 0;
+        try { mtimeMs = statSync(join(outbox, name)).mtimeMs; } catch { continue; }
+        pending.push({ id, outbox, name, mtimeMs });
+      }
+    }
+    for (const { id, outbox, name: f } of sendOrder(pending)) {
+      const full = join(outbox, f);
+      try {
+        const raw = readFileSync(full, 'utf8');
+        let partial: Partial<HiveMessage>;
         try {
-          const raw = readFileSync(full, 'utf8');
-          let partial: Partial<HiveMessage>;
-          try {
-            partial = JSON.parse(raw) as Partial<HiveMessage>;
-          } catch {
-            const repaired = repairLiteralLineBreaksInJsonStrings(raw);
-            if (!repaired.changed) {
-              this.appendLog({ kind: 'drop', reason: 'malformed-json', from: id, file: f });
-              try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
-              continue;
-            }
-            try {
-              partial = JSON.parse(repaired.text) as Partial<HiveMessage>;
-            } catch {
-              this.appendLog({ kind: 'drop', reason: 'malformed-json', from: id, file: f });
-              try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
-              continue;
-            }
-            this.appendLog({
-              kind: 'outbox-repair',
-              from: id,
-              file: f,
-              repair: 'literal-line-break'
-            });
-          }
-          // id and from are the harness's (PROTOCOL.md): an agent-chosen id
-          // could collide with another message in the recipient's inbox and
-          // overwrite it, and an agent-chosen from could claim to be god or the
-          // human. The sender is the owner of the outbox; the id is minted here.
-          let msg = this.normalize({ ...partial, id: undefined }, id);
-          msg.from = id;
-          if (typeof partial.from === 'string' && partial.from !== id) {
-            this.appendLog({ kind: 'outbox-from-replaced', from: id, claimed: partial.from.slice(0, 128), id: msg.id });
-          }
-          if (msg.in_reply_to) msg.in_reply_to = this.threadRef(id, msg.to, msg.in_reply_to);
-          const hint = typeof partial.id === 'string' ? partial.id.trim().slice(0, 128) : '';
-          if (hint) {
-            msg.agent_id_hint = hint;
-            this.rememberAgentId(id, hint, msg.id);
-          }
-          // What leaves a custodian is redacted first (criticalConnections.ts);
-          // the archived copy is the redacted one, never the raw text.
-          const out = this.outgoing(msg);
-          // Held for the human's sign-off (a custodian's mail): main keeps the
-          // redacted copy; the raw file goes, and nothing is routed.
-          if (out.hold) {
-            rmSync(full, { force: true });
-            this.appendLog({ kind: 'outbox-held', from: id, id: msg.id, to: msg.to, ...(out.note ? { note: out.note } : {}) });
-            continue;
-          }
-          if (out.note) {
-            msg = out.msg;
-            writeFileSync(join(outbox, '.sent', f), JSON.stringify(msg, null, 2), 'utf8');
-            rmSync(full, { force: true });
-            this.appendLog({ kind: 'outbox-redacted', from: id, id: msg.id, note: out.note });
-            this.routeMessage(msg);
-            routed++;
-            continue;
-          }
-          this.routeMessage(msg);
-          renameSync(full, join(outbox, '.sent', f)); // archive, don't reprocess
-          routed++;
+          partial = JSON.parse(raw) as Partial<HiveMessage>;
         } catch {
-          // malformed file — quarantine so we don't spin on it
-          try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
+          const repaired = repairLiteralLineBreaksInJsonStrings(raw);
+          if (!repaired.changed) {
+            this.appendLog({ kind: 'drop', reason: 'malformed-json', from: id, file: f });
+            try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
+            continue;
+          }
+          try {
+            partial = JSON.parse(repaired.text) as Partial<HiveMessage>;
+          } catch {
+            this.appendLog({ kind: 'drop', reason: 'malformed-json', from: id, file: f });
+            try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
+            continue;
+          }
+          this.appendLog({
+            kind: 'outbox-repair',
+            from: id,
+            file: f,
+            repair: 'literal-line-break'
+          });
         }
+        // id and from are the harness's (PROTOCOL.md): an agent-chosen id
+        // could collide with another message in the recipient's inbox and
+        // overwrite it, and an agent-chosen from could claim to be god or the
+        // human. The sender is the owner of the outbox; the id is minted here.
+        let msg = this.normalize({ ...partial, id: undefined }, id);
+        msg.from = id;
+        if (typeof partial.from === 'string' && partial.from !== id) {
+          this.appendLog({ kind: 'outbox-from-replaced', from: id, claimed: partial.from.slice(0, 128), id: msg.id });
+        }
+        if (msg.in_reply_to) msg.in_reply_to = this.threadRef(id, msg.to, msg.in_reply_to);
+        // `supersedes` may name the sender's own label for its earlier message.
+        if (msg.supersedes) msg.supersedes = this.threadRef(id, msg.to, msg.supersedes);
+        const hint = typeof partial.id === 'string' ? partial.id.trim().slice(0, 128) : '';
+        if (hint) {
+          msg.agent_id_hint = hint;
+          this.rememberAgentId(id, hint, msg.id);
+        }
+        // What leaves a custodian is redacted first (criticalConnections.ts);
+        // the archived copy is the redacted one, never the raw text.
+        const out = this.outgoing(msg);
+        // Held for the human's sign-off (a custodian's mail): main keeps the
+        // redacted copy; the raw file goes, and nothing is routed.
+        if (out.hold) {
+          rmSync(full, { force: true });
+          this.appendLog({ kind: 'outbox-held', from: id, id: msg.id, to: msg.to, ...(out.note ? { note: out.note } : {}) });
+          continue;
+        }
+        if (out.note) {
+          msg = out.msg;
+          writeFileSync(join(outbox, '.sent', f), JSON.stringify(msg, null, 2), 'utf8');
+          rmSync(full, { force: true });
+          this.appendLog({ kind: 'outbox-redacted', from: id, id: msg.id, note: out.note });
+          this.fileAnswered(msg, this.routeMessage(msg));
+          routed++;
+          continue;
+        }
+        this.fileAnswered(msg, this.routeMessage(msg));
+        renameSync(full, join(outbox, '.sent', f)); // archive, don't reprocess
+        routed++;
+      } catch {
+        // malformed file — quarantine so we don't spin on it
+        try { renameSync(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
       }
     }
     if (routed > 0) this.commit(`hive: routed ${routed} message(s)`);
@@ -3600,6 +3834,22 @@ export class HiveManager {
   async inboxBacklogAsync(id: string): Promise<number> {
     try { return (await readdirAsync(join(this.agentDir(id), 'inbox'))).filter((f) => f.endsWith('.json')).length; } catch { return 0; }
   }
+  /** The undrained inbox count plus when the oldest of it arrived (epoch ms;
+   *  null when the inbox is empty). A high count alone does not say whether the
+   *  agent is behind or merely busy for a minute. The time comes from the id the
+   *  router minted (main's clock, no stat); only a file whose name carries no
+   *  such stamp is stat'ed, and a WSL floor's file times can drift. */
+  async inboxStatsAsync(id: string): Promise<{ count: number; oldestMs: number | null }> {
+    const dir = join(this.agentDir(id), 'inbox');
+    let files: string[];
+    try { files = (await readdirAsync(dir)).filter((f) => f.endsWith('.json')); } catch { return { count: 0, oldestMs: null }; }
+    const times = await Promise.all(files.map((f) => {
+      const minted = messageIdTime(f);
+      return minted !== null ? minted : statAsync(join(dir, f)).then((s) => s.mtimeMs, () => null);
+    }));
+    const known = times.filter((t): t is number => typeof t === 'number');
+    return { count: files.length, oldestMs: known.length ? Math.min(...known) : null };
+  }
   inboxBacklog(id: string): number {
     const dir = join(this.agentDir(id), 'inbox');
     if (!existsSync(dir)) return 0;
@@ -3672,9 +3922,12 @@ export class HiveManager {
     const home = join(dir, '.gemini-hive');
     const settingsPath = join(home, 'system-settings.json');
     try {
-      mkdirSync(home, { recursive: true });
+      // Gemini reads only these two files from here (the settings path is
+      // handed to it; its home stays the user's), both rewritten every spawn.
+      // Written without following a link someone else left in their place.
+      ownFolder(home);
       const shim = join(home, 'gemini-hook.cjs');
-      writeFileSync(shim, GEMINI_HOOK_SHIM, 'utf8');
+      writeOwnFile(shim, GEMINI_HOOK_SHIM);
       const hook = (name: string, matcher?: string) => ({
         ...(matcher ? { matcher } : {}),
         sequential: true,
@@ -3697,7 +3950,7 @@ export class HiveManager {
           AfterAgent: [hook('after-agent')]
         }
       };
-      writeFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
+      writeOwnFile(settingsPath, JSON.stringify(settings, null, 2));
     } catch (e) { console.error('[hive] installGeminiHooks failed:', e); }
     return settingsPath;
   }
@@ -3708,7 +3961,7 @@ export class HiveManager {
    *  Codex's hook contract is already Claude-shaped: snake_case stdin
    *  (hook_event_name/tool_name/tool_input/session_id/cwd) and a matching response
    *  contract, where `Stop` honoring {decision:'block',reason} means "continue,
-   *  using reason as the next prompt" — exactly what drainForStop() returns. So we
+   *  using reason as the next prompt" (HookServer no longer blocks at Stop). So we
    *  reuse the Claude `cth-hook` shim VERBATIM (no translator, unlike agy) and let
    *  HookServer handle everything unchanged.
    *
@@ -3724,14 +3977,27 @@ export class HiveManager {
   private installCodexHooks(dir: string, agentId: string): string {
     const home = join(dir, '.codex');
     try {
-      mkdirSync(home, { recursive: true });
+      ownFolder(home);
       const userHome = join(this.userHome(), '.codex');
       // Symlink the user's login so the isolated home authenticates as them.
       // (config.toml is NOT symlinked — we write our own below, seeded from theirs,
       // because it must carry our [hooks] tables.) Fall back to copy where symlinks
       // need privilege (Windows). Idempotent — skip if already linked.
+      // Pre-staging: every agent's shell may write the hive root, and a missing
+      // control file is not in the sandbox's denyWrite (controlPathsNow), so
+      // another agent could have left files here before this one first ran
+      // as Codex. What Codex loads from its home that the office does not
+      // write is removed on every spawn (CODEX_HOME_FOREIGN); a login or a
+      // packages folder that is not the user's is replaced.
+      for (const name of CODEX_HOME_FOREIGN) removeNoFollow(join(home, name));
       const authSrc = join(userHome, 'auth.json');
       const authDest = join(home, 'auth.json');
+      // A copy (where links need privilege) is kept while it is the same
+      // account: Codex rotates the refresh token in it, so the user's file may
+      // be the stale one.
+      // Without a login of the user's there is nothing to compare with: one
+      // made inside the agent (codex login in its terminal) stays.
+      if (existsSync(authSrc) && existsSync(authDest) && !this.sameCodexLogin(authSrc, authDest)) removeNoFollow(authDest);
       if (existsSync(authSrc) && !existsSync(authDest)) {
         try { this.linkPath(authSrc, authDest, false); }
         catch { try { copyFileSync(authSrc, authDest); } catch { /* best-effort */ } }
@@ -3739,8 +4005,10 @@ export class HiveManager {
       // The managed app-server daemon used by Codex Remote Control is launched
       // from the standalone install rooted at $CODEX_HOME/packages. Share the
       // user's installed binaries without duplicating them into every agent.
+      // Only ever a link to the user's: anything else there would be launched.
       const packagesSrc = join(userHome, 'packages');
       const packagesDest = join(home, 'packages');
+      if (!this.linksTo(packagesDest, packagesSrc)) removeNoFollow(packagesDest);
       if (existsSync(packagesSrc) && !existsSync(packagesDest)) {
         try {
           this.linkPath(packagesSrc, packagesDest, true);
@@ -3753,7 +4021,7 @@ export class HiveManager {
       // this config.toml from the user's (their model/provider/trust settings carry
       // over) and append a `[[hooks.<Event>]]` group per event, each pointing at the
       // SAME cth-hook shim — reused verbatim (Codex's hook payload + response are
-      // already Claude-shaped, so HookServer/drainForStop run unchanged). Regenerated
+      // already Claude-shaped, so HookServer runs unchanged). Regenerated
       // each spawn (idempotent). Serialize the generated command as a TOML basic
       // string; JSON string escaping is compatible here and, on POSIX, preserves
       // the embedded quotes required when a user-selected hive path has spaces.
@@ -3790,7 +4058,7 @@ export class HiveManager {
           config += `\n[[hooks.${ev}]]\n[[hooks.${ev}.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\ntimeout = 30\n`;
         }
       }
-      writeFileSync(join(home, 'config.toml'), config, 'utf8');
+      writeOwnFile(join(home, 'config.toml'), config);
 
       // Keep each worker's CODEX_HOME isolated while putting its rollout data
       // below Codex's standard scan roots. External usage tools can then discover
@@ -3798,6 +4066,27 @@ export class HiveManager {
       this.exposeCodexDataDirs(home, userHome, agentId);
     } catch (e) { console.error('[hive] installCodexHooks failed:', e); }
     return home;
+  }
+
+  /** `link` is a link (a junction included) that resolves to `target`. */
+  private linksTo(link: string, target: string): boolean {
+    try {
+      if (!lstatSync(link).isSymbolicLink()) return false;
+      return realpathSync(link) === realpathSync(target);
+    } catch { return false; }
+  }
+
+  /** A Codex login in the agent's home that is the user's: their link, or a
+   *  copy for the same account (same API key and ChatGPT account id). */
+  private sameCodexLogin(user: string, agent: string): boolean {
+    if (this.linksTo(agent, user)) return true;
+    try {
+      if (lstatSync(agent).isSymbolicLink()) return false;
+      const a = JSON.parse(readFileSync(user, 'utf8')) as { OPENAI_API_KEY?: unknown; tokens?: { account_id?: unknown } };
+      const b = JSON.parse(readFileSync(agent, 'utf8')) as typeof a;
+      return (a.OPENAI_API_KEY ?? null) === (b.OPENAI_API_KEY ?? null) && (a.tokens?.account_id ?? null) === (b.tokens?.account_id ?? null)
+        && (a.OPENAI_API_KEY != null || a.tokens?.account_id != null);
+    } catch { return false; }
   }
 
   private exposeCodexDataDirs(home: string, userHome: string, agentId: string): void {
@@ -3924,8 +4213,9 @@ export class HiveManager {
    * The bubblewrap argv for a pi or agy agent (shared/bwrapSandbox.ts), or
    * null when bubblewrap cannot run here (native Windows, or not installed: the
    * Setup row says so and the agent's card shows it is not sandboxed).
-   * Writable: the same folders Claude Code's sandbox gets (its hive folder, the
-   * hive, extra dirs), the project or worktree it works in, the hook socket's
+   * Writable: the same folders Claude Code's sandbox gets (its hive folder,
+   * the hive's shared folders or for god the hive, extra dirs:
+   * sandboxWritableDirs), the project or worktree it works in, the hook socket's
    * folder and the CLI's own state (cliStateMounts: pi's login, agy's
    * conversations and login).
    */
@@ -3939,7 +4229,13 @@ export class HiveManager {
     // (and --unshare-net does not stop a socket on disk), so it is covered
     // unless the human allowed Docker; always for a custodian.
     const dockerHide = opts.docker && !opts.lockdown ? [] : await this.dockerSockets();
-    const sockDir = sock && !/^tcp:/.test(sock) && !/^\\\\/.test(sock) ? [dirname(sock)] : [];
+    // Its folder writable, so the app can make the socket again after a
+    // restart and a running agent still finds it. Not when that folder is the
+    // hive root (native Linux's usual <hive>/hooks.sock): that would open every
+    // other agent's folder (sandboxWritableDirs). There, the read-only view of
+    // the root is enough: connect() on a socket needs no writable mount (as
+    // with the Docker socket below), and a new socket shows through it.
+    const sockDir = sock && !/^tcp:/.test(sock) && !/^\\\\/.test(sock) && resolve(dirname(sock)) !== resolve(root) ? [dirname(sock)] : [];
     const lin = (p: string): string => this.forAgent(p).replace(/\\/g, '/');
     const userHome = lin(this.userHome());
     const state = cliStateMounts(cli, userHome);
@@ -4063,12 +4359,19 @@ export class HiveManager {
       // Pi discovers extensions under its agent dir; we write to the documented
       // `extensions/` location (and keep it isolated per agent).
       const extDir = join(home, 'extensions');
+      // Emptied first, on every spawn: every agent's shell may write the hive
+      // root, and a missing control file is not in the sandbox's denyWrite
+      // (controlPathsNow), so another agent could have left an extension here
+      // before this one first ran as pi. Pi would load it with this agent's
+      // rights. Only ours stays.
+      ownFolder(home);
+      removeNoFollow(extDir);
       mkdirSync(extDir, { recursive: true });
       writeFileSync(join(extDir, 'hive-bridge.js'), PI_EXTENSION, 'utf8');
       // A manifest so Pi auto-loads the extension on start (best-effort; harmless if
       // Pi ignores it). Kept minimal and hive-authored.
       const manifest = { name: 'munder-hive-bridge', version: '0.3.2', main: 'extensions/hive-bridge.js', auto: true };
-      writeFileSync(join(home, 'extensions.json'), JSON.stringify(manifest, null, 2), 'utf8');
+      writeOwnFile(join(home, 'extensions.json'), JSON.stringify(manifest, null, 2));
 
       const userPiDir = join(this.userHome(), '.pi', 'agent');
       // Your Pi login (`/login`: Claude, ChatGPT, Copilot, Gemini…) and the keys
@@ -4101,9 +4404,12 @@ export class HiveManager {
             const s = JSON.parse(data) as Record<string, unknown>;
             data = JSON.stringify(Object.fromEntries(Object.entries(s).filter(([k]) => ['defaultProvider', 'defaultModel', 'defaultThinkingLevel'].includes(k))), null, 2);
           }
-          writeFileSync(join(home, fileName), data, 'utf8');
+          writeOwnFile(join(home, fileName), data);
         } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') console.error(`[hive] installPiHooks copy ${fileName} failed:`, e);
+          // None of the user's: none here either (a settings.json someone else
+          // left could name packages or extensions for pi to load).
+          if ((e as NodeJS.ErrnoException).code === 'ENOENT') { try { removeNoFollow(join(home, fileName)); } catch { /* next spawn */ } }
+          else console.error(`[hive] installPiHooks copy ${fileName} failed:`, e);
         }
       }
     } catch (e) { console.error('[hive] installPiHooks failed:', e); }
@@ -4130,12 +4436,18 @@ export class HiveManager {
       // tui.json (current builds) and opencode.json (older builds read `theme`
       // there and migrate it; the migration skips when tui.json already exists).
       // Per-agent dir only, the user's ~/.config/opencode is never touched.
-      if (theme) {
-        mkdirSync(home, { recursive: true });
-        const choice = { theme: 'system' };
-        writeFileSync(join(home, 'tui.json'), JSON.stringify({ $schema: 'https://opencode.ai/tui.json', ...choice }, null, 2), 'utf8');
-        writeFileSync(join(home, 'opencode.json'), JSON.stringify({ $schema: 'https://opencode.ai/config.json', ...choice }, null, 2), 'utf8');
-      }
+      // Everything OpenCode loads from this dir is ours, rewritten or removed on
+      // every spawn: every agent's shell may write the hive root, and a missing
+      // control file is not in the sandbox's denyWrite (controlPathsNow), so
+      // another agent could have left a plugin, a custom tool or a config (MCP
+      // servers, permissions) here before this one first ran as OpenCode.
+      ownFolder(home);
+      for (const name of ['plugin', 'plugins', 'tool', 'tools']) removeNoFollow(join(home, name));
+      removeNoFollow(join(home, 'opencode.jsonc'));
+      const choice = theme ? { theme: 'system' } : {};
+      if (theme) writeOwnFile(join(home, 'tui.json'), JSON.stringify({ $schema: 'https://opencode.ai/tui.json', ...choice }, null, 2));
+      else removeNoFollow(join(home, 'tui.json'));
+      writeOwnFile(join(home, 'opencode.json'), JSON.stringify({ $schema: 'https://opencode.ai/config.json', ...choice }, null, 2));
       // BOTH `plugin/` and `plugins/`. OpenCode's current docs specify `plugins/`
       // (plural); older builds — and the shape this bridge was originally written
       // against — auto-load from `plugin/` (singular). Since the whole bridge is
@@ -4172,7 +4484,7 @@ export class HiveManager {
     const config = join(dir, 'crush.json');
     const data = join(dir, '.crush-data');
     try {
-      mkdirSync(data, { recursive: true });
+      ownFolder(data);
       // Override base_url → loopback for ONLY the provider whose wire-shape matches
       // the proxy (`api`): the single-upstream sidecar forwards bytes unchanged, so
       // routing a different-wire/host provider (e.g. anthropic when api='openai', or
@@ -4192,7 +4504,7 @@ export class HiveManager {
       // sits on xterm's, which follows the app theme. Set whenever the app
       // passes a theme, dark included, so both modes look the same way.
       const options = theme ? { tui: { transparent: true } } : undefined;
-      writeFileSync(config, JSON.stringify(options ? { providers, options } : { providers }, null, 2), 'utf8');
+      writeOwnFile(config, JSON.stringify(options ? { providers, options } : { providers }, null, 2));
     } catch (e) { console.error('[hive] installCrushConfig failed:', e); }
     return { config, data };
   }
@@ -4298,7 +4610,7 @@ export class HiveManager {
         agents?: Array<{
           id: string; name?: string; role?: string; isGod?: boolean;
           breaker?: string; tokens?: number | null; usd?: number | null;
-          lastTool?: string | null; lastActiveSecAgo?: number | null; inboxBacklog?: number;
+          lastTool?: string | null; lastActiveSecAgo?: number | null; inboxBacklog?: number; inboxUnreadSince?: string | null;
           onHold?: boolean;
         }>;
       };
@@ -4328,7 +4640,14 @@ export class HiveManager {
         if (a.usd) bits.push(`$${a.usd.toFixed(2)}`);
         // null = its engine has reported no usage (yet), which is not "spent nothing".
         if (a.tokens === null && a.usd === null) bits.push('usage not reported');
-        if (a.inboxBacklog) bits.push(`inbox ${a.inboxBacklog}`);
+        if (a.inboxBacklog) {
+          // Since when the oldest of it has waited: a count alone cannot tell an
+          // agent that is behind from one that got mail a minute ago. An
+          // absolute time, so the line (and its signature) changes only when
+          // the backlog does, never just because a minute passed.
+          const since = Date.parse(a.inboxUnreadSince ?? '');
+          bits.push(Number.isFinite(since) ? `inbox ${a.inboxBacklog}, unread since ${unreadSinceLabel(since)}` : `inbox ${a.inboxBacklog}`);
+        }
         if (a.breaker && a.breaker !== 'ok' && a.breaker !== 'none') bits.push(`breaker ${a.breaker}`);
         if (a.isGod) bits.push('you');
         // First in the row after the role would be louder, but this reads in

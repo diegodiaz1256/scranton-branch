@@ -26,8 +26,8 @@ test('the disk is read-only except the writable set; /tmp is private; credential
   const exists = (p) => ['/home/u/.ssh', '/home/u/.aws', '/home/u/.pi/agent/auth.json'].includes(p);
   const a = bwrapArgs({ writable: ['/home/u/office/hive/agents/jim', '/home/u/office/hive', '/home/u/project/'], writableFiles: ['/home/u/.pi/agent/auth.json'], home: '/home/u' }, exists);
   assert.deepEqual(a.slice(0, 10), ['--die-with-parent', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp']);
-  assert.deepEqual(pairs(a, '--bind-try'), ['/home/u/office/hive/agents/jim', '/home/u/office/hive', '/home/u/project']);
-  assert.deepEqual(pairs(a, '--bind'), ['/home/u/.pi/agent/auth.json'], 'the pi login it refreshes');
+  assert.deepEqual(pairs(a, '--bind-try'), ['/home/u/office/hive/agents/jim', '/home/u/office/hive', '/home/u/project', '/home/u/.pi/agent/auth.json'], 'the writable set, then the pi login it refreshes');
+  assert.deepEqual(pairs(a, '--bind'), [], 'every bind is a -try: a mount point gone since the check never stops bwrap');
   assert.deepEqual(pairs(a, '--tmpfs'), ['/tmp', '/home/u/.ssh', '/home/u/.aws'], 'only existing credential folders are hidden');
   assert.ok(a.lastIndexOf('--bind-try') < a.indexOf('/home/u/.ssh'), 'hidden after the writable binds');
   assert.ok(!a.includes('--unshare-net'), 'host network: the model API and the app\'s loopback services');
@@ -63,12 +63,16 @@ test('a pi agent is wrapped where bubblewrap runs, with Claude\'s writable set p
   // As the agent sees paths (a WSL floor's distro, or Linux itself).
   const lin = (p) => p.replace(/^([A-Za-z]):/, (_m, d) => `/mnt/${d.toLowerCase()}`).split(path.sep).join('/');
   hive.forAgent = lin;
+  // Native Linux puts the hook socket in the hive root (Windows: a named
+  // pipe): the same here on every platform. Its folder is not opened for it.
+  hive.sockPath = () => path.join(home, 'hive', 'hooks.sock');
   const inj = await hive.ensureAgent({ id: 'pi-1', name: 'Pi', provider: 'pi', cwd: project }, { extraWritableDirs: [path.join(home, 'palace')] });
   assert.equal(inj.osSandbox, 'app');
   const binds = pairs(inj.wrap, '--bind-try');
-  for (const d of [path.join(home, 'hive', 'agents', 'pi-1'), path.join(home, 'hive'), path.join(home, 'palace'), project]) {
+  for (const d of [path.join(home, 'hive', 'agents', 'pi-1'), path.join(home, 'hive', 'research'), path.join(home, 'hive', 'lists'), path.join(home, 'palace'), project]) {
     assert.ok(binds.includes(lin(d)), `${d} writable`);
   }
+  assert.ok(!binds.includes(lin(path.join(home, 'hive'))), 'not the hive root (agent-dir-isolation.test.cjs)');
   assert.ok(pairs(inj.wrap, '--tmpfs').some((p) => p.endsWith('/.ssh')));
   const ro = pairs(inj.wrap, '--ro-bind-try');
   assert.equal(ro[0], lin(path.join(home, 'hive', 'agents')), 'the other agents folders are read-only');
