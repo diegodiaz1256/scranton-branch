@@ -49,6 +49,63 @@ export function latestDone(agentDir: string, since: number): { at: number; text:
   return best;
 }
 
+/** What pty:spawn does with an agent the renderer starts again (Restore team,
+ *  a restart, Reopen) given its persisted temp hiring:
+ *   - 'none'    not a temp: a normal start.
+ *   - 'refuse'  a temp that is finished (its done, or released some other way:
+ *               archive request, reap, stop) stays archived. It used to come
+ *               back a second later under the same id with an empty context.
+ *   - 'regular' the same, but the human reopened it by hand: it comes back as a
+ *               regular agent (its hiring is dropped).
+ *   - 'restore' an unfinished temp: back under the worker controller.
+ *  `doneAt` is workerDoneAt for it (null when it never signaled done). */
+export function tempRevival(
+  temp: Pick<TempHiring, 'released'> | undefined, doneAt: number | null, reopen: boolean
+): 'none' | 'refuse' | 'regular' | 'restore' {
+  if (!temp) return 'none';
+  if (doneAt === null && !temp.released) return 'restore';
+  return reopen ? 'regular' : 'refuse';
+}
+
+/** The prefix of the work order re-sent to a temp that came back in a FRESH
+ *  session (restored or restarted without its conversation). */
+export const RESTARTED_TEMP_PREFIX = '[RESTARTED — fresh session, previous context lost; check your branch/worktree for progress]';
+
+/** The work order re-sent to a temp that came back without its conversation:
+ *  its original objective, so it does not sit idle at 0% context with nobody
+ *  told, plus how to finish. `boss` is who its done goes to. */
+export function restartedTempOrder(objective: string, boss: string): string {
+  return `${RESTARTED_TEMP_PREFIX} Your terminal was started again and your earlier conversation is gone. `
+    + `Check \`git status\` and \`git log\` in your folder to see what you already did, then carry on with the task below.\n\n`
+    + `${objective.trim()}\n\n[WORKER COMPLETION] When finished, signal done by sending ONE outbox message to ${boss} with "act":"done" and a short result summary. Do NOT push to any remote.`;
+}
+
+/** True when the spawn arguments already ask the CLI to continue a session
+ *  (`--resume`, `--continue`, agy's `--conversation`, Crush's `--session`,
+ *  Codex's `resume` subcommand): main did not have to add a resume of its own,
+ *  so `resumed` is not reported, but the conversation is there. */
+export function argsResume(args: readonly string[] | undefined): boolean {
+  if (!args?.length) return false;
+  if (args[0] === 'resume') return true;
+  return args.some((a) => /^--(resume|continue|conversation|session)(=|$)/.test(a));
+}
+
+/** True when the temp's work order (conversation `worker-<reqId>`) is still
+ *  unread in its inbox: a fresh session reads it on its own, so re-sending it
+ *  would only make two copies of the job. Unreadable means "no". */
+export function hasUnreadOrder(agentDir: string, reqId: string): boolean {
+  const inbox = join(agentDir, 'inbox');
+  let files: string[];
+  try { files = readdirSync(inbox).filter((f) => f.endsWith('.json')); } catch { return false; }
+  for (const f of files) {
+    try {
+      const msg = JSON.parse(readFileSync(join(inbox, f), 'utf8')) as Record<string, unknown>;
+      if (msg.conversation === `worker-${reqId}`) return true;
+    } catch { /* skip unreadable */ }
+  }
+  return false;
+}
+
 /** Why `requester` may NOT archive agent `id` through archive-requests, or
  *  null when it may: only a temp it started itself. `requester` unset is the
  *  orchestrator (the hive's archive-requests/), which owns the temps it hired

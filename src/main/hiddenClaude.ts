@@ -6,7 +6,7 @@ import { resolveCommand, userShellPath } from './shellEnv';
 import { expandTilde } from './fs';
 import { projectDir } from './transcript';
 import { ensureKilled } from './procKill';
-import { linuxizeText, parseWslPath, spillLongArgs, wslAgentTmpDir, wslCommand } from './wsl';
+import { agentWslPlace, linuxizeText, spillLongArgs, wslAgentTmpDir, wslCommand, wslFloorDistro } from './wsl';
 
 /**
  * Shared helper: run a HIDDEN interactive claude session (ephemeral PTY) and
@@ -102,7 +102,7 @@ export async function runHiddenClaude(prompt: string, opts: HiddenClaudeOptions)
   // On a WSL floor, Claude's temp folder in the user's own cache, as for the
   // floor's agents (wsl.ts AGENT_TMP_SCRIPT): /tmp/claude-<uid> may belong to
   // someone else, and Claude then refuses to start.
-  const floor = process.platform === 'win32' && opts.cwd ? parseWslPath(opts.cwd) : null;
+  const floor = process.platform === 'win32' && opts.cwd ? agentWslPlace(opts.cwd, wslFloorDistro()) : null;
   if (floor && !opts.env?.CLAUDE_CODE_TMPDIR) {
     const tmp = await wslAgentTmpDir(floor.distro);
     if (tmp) opts = { ...opts, env: { ...(opts.env ?? {}), CLAUDE_CODE_TMPDIR: tmp } };
@@ -143,8 +143,10 @@ function runHiddenClaudeNow(prompt: string, opts: HiddenClaudeOptions): Promise<
     // targets through cmd.exe. A real claude.exe (WinGet) launches directly. (#22)
     // A WSL floor (cwd under \\wsl.localhost): claude runs inside the distro,
     // with Linux paths, as the floor's agents do. cmd.exe cannot even start in a
-    // UNC folder, and Windows may not have claude at all.
-    const wsl = process.platform === 'win32' ? parseWslPath(cwd) : null;
+    // UNC folder, and Windows may not have claude at all. A Windows folder on a
+    // WSL floor runs there too (at /mnt/<drive>/…), like the floor's agents:
+    // the transcript is then looked for in the distro (transcript.ts claudeProjects).
+    const wsl = process.platform === 'win32' ? agentWslPlace(cwd, wslFloorDistro()) : null;
     const winWrap = !wsl && process.platform === 'win32' && !/\.(exe|com)$/i.test(exe);
     let spawnFile = winWrap ? (process.env.ComSpec || 'cmd.exe') : exe;
     let spawnArgs = winWrap ? ['/c', exe, ...args] : args;

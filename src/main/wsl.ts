@@ -101,17 +101,73 @@ export function fromLinuxPath(p: string, distro: string, home?: () => string | n
  *  values), and every Windows drive path to its /mnt/<drive> path: inside the
  *  distro that is the only way to reach it (the app's resources, userData). A
  *  quoted drive path may hold spaces ("C:\Program Files\…"); an unquoted one
- *  ends at the first space. */
+ *  ends at the first space. The same holds for a UNC path of `distro`. */
 export function linuxizeText(text: string, distro: string): string {
-  const re = new RegExp(`[\\\\/]{2}(?:wsl\\.localhost|wsl\\$)[\\\\/]${distro.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}((?:[\\\\/][^\\s"'\`<>|]*)?)`, 'gi');
+  // The distro name must end there: distro `Ubuntu` is not `Ubuntu-22.04`
+  // (no name character, nor a dot followed by one, may come next), while
+  // punctuation after it is fine: "(\\wsl.localhost\Ubuntu)." or "…\Ubuntu, then".
+  const unc = `[\\\\/]{2}(?:wsl\\.localhost|wsl\\$)[\\\\/]${distro.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-])`;
+  const quoted = new RegExp(`(["'\`])${unc}((?:[\\\\/][^"'\`\\r\\n]*)?)\\1`, 'gi');
+  const re = new RegExp(`${unc}((?:[\\\\/][^\\s"'\`<>|]*)?)`, 'gi');
+  const linux = (rest: string): string => (rest ? rest.replace(/\\/g, '/') : '/');
   const drive = (d: string, rest: string): string => {
     const r = rest.replace(/\\/g, '/').replace(/\/+$/, '');
     return `/mnt/${d.toLowerCase()}${r ? `/${r}` : ''}`;
   };
   return text
-    .replace(re, (_m, rest: string) => (rest ? rest.replace(/\\/g, '/') : '/'))
+    .replace(quoted, (_m, q: string, rest: string) => `${q}${linux(rest)}${q}`)
+    .replace(re, (_m, rest: string) => linux(rest))
     .replace(/(["'`])([A-Za-z]):\\([^"'`\r\n]*)\1/g, (_m, q: string, d: string, rest: string) => `${q}${drive(d, rest)}${q}`)
     .replace(/(^|[\s=(:,;])([A-Za-z]):\\([^\s"'`<>|]*)/g, (_m, pre: string, d: string, rest: string) => `${pre}${drive(d, rest)}`);
+}
+
+/** An environment value for a process inside `distro`. A value that IS one
+ *  path (KG_ROOT, KG_CLI, HIVE_ROOT…), a drive path or a UNC path, may hold
+ *  spaces and is translated whole; anything else goes through linuxizeText. */
+export function linuxizeEnvValue(v: string, distro: string): string {
+  if (!v.includes(';') && (/^[A-Za-z]:[\\/]/.test(v) || parseWslPath(v))) return toLinuxPath(v, distro) ?? v;
+  return linuxizeText(v, distro);
+}
+
+/** Whole paths (dropped files) for an agent inside `distro`: each becomes its
+ *  Linux path, spaces and all; with no distro, or for another distro's files
+ *  (no Linux path here), the path is kept. Non-strings are dropped. */
+export function agentSidePaths(paths: unknown[], distro: string | null | undefined): string[] {
+  const list = paths.filter((p): p is string => typeof p === 'string' && p.length > 0);
+  return distro ? list.map((p) => toLinuxPath(p, distro) ?? p) : list;
+}
+
+/** Does this text name a Windows path linuxizeText would rewrite (a drive
+ *  path or a WSL UNC path)? Cheap, for every write into a terminal. */
+export function hasWindowsPath(text: string): boolean {
+  return text.includes(':\\') || /[\\/]{2}wsl(?:\.localhost|\$)[\\/]/i.test(text);
+}
+
+/** Output of wsl.exe as text. wsl.exe's own messages are UTF-16LE (with a
+ *  BOM or not), what the Linux side prints is UTF-8: UTF-16 is told apart by
+ *  its NUL high bytes, which plain text never has. Decoding UTF-16 as UTF-8
+ *  garbled every non-ASCII letter ("distribución") and left NULs between
+ *  the rest, so describeWslError's patterns missed localized errors. */
+export function decodeWslOutput(raw: unknown): string {
+  if (typeof raw === 'string') return raw;
+  if (!Buffer.isBuffer(raw)) return raw == null ? '' : String(raw);
+  const utf16 = (raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xfe) || (() => {
+    const n = Math.min(raw.length, 1024) & ~1;
+    let zeros = 0;
+    for (let i = 1; i < n; i += 2) if (raw[i] === 0) zeros++;
+    return n > 0 && zeros * 4 >= n / 2;
+  })();
+  return (utf16 ? raw.toString('utf16le') : raw.toString('utf8')).replace(/^﻿/, '');
+}
+
+/** A failed wsl.exe call with its stderr decoded (decodeWslOutput) into both
+ *  `stderr` and the message, so callers that show `e.message` read words. */
+function wslFailure(err: unknown): Error {
+  const e = (err instanceof Error ? err : new Error(String(err))) as Error & { stderr?: unknown };
+  const text = decodeWslOutput(e.stderr).replace(/\0/g, '').trim();
+  e.stderr = text;
+  if (text) e.message = `${e.message.split(/\r?\n/)[0]}\n${text}`;
+  return e;
 }
 
 /**
@@ -120,7 +176,7 @@ export function linuxizeText(text: string, distro: string): string {
  * NULs are stripped before matching. Unknown failures keep their first line.
  */
 export function describeWslError(raw: unknown, distro?: string): string {
-  const decode = (b: unknown): string => (Buffer.isBuffer(b) ? (b.includes(0) ? b.toString('utf16le') : b.toString('utf8')) : String(b ?? ''));
+  const decode = decodeWslOutput;
   let text: string;
   if (raw instanceof Error) {
     const e = raw as Error & { code?: string; stderr?: unknown };
@@ -201,21 +257,86 @@ export function wslSecretRun(distro: string, cwd: string, command: string): { fi
 }
 
 /** Where each of `bins` resolves inside `distro` (null when missing), with
- *  the same login shell + version managers agents get. One wsl.exe call. */
-export function probeInDistro(distro: string, bins: string[], onError?: (message: string) => void): Promise<Record<string, string | null>> {
+ *  the same login shell + version managers agents get. One wsl.exe call.
+ *  When wsl.exe failed, timed out or answered nothing, every bin is null AND
+ *  `onError` is called: a caller must not read that as "not installed". */
+export function probeInDistro(
+  distro: string,
+  bins: string[],
+  onError?: (message: string, info: { timedOut: boolean }) => void
+): Promise<Record<string, string | null>> {
   const safe = bins.filter((b) => /^[A-Za-z0-9._-]+$/.test(b));
   const script = [...WSL_SETUP, 'for b in "$@"; do printf "%s\\t%s\\n" "$b" "$(command -v "$b" 2>/dev/null)"; done'].join('; ');
   return new Promise((resolve) => {
-    execFile('wsl.exe', ['-d', distro, '--exec', 'bash', '-lc', script, 'bash', ...safe], { timeout: 45000, windowsHide: true }, (err, stdout) => {
+    execFile('wsl.exe', ['-d', distro, '--exec', 'bash', '-lc', script, 'bash', ...safe], { encoding: 'buffer', timeout: 45000, windowsHide: true }, (err, stdout) => {
       const out: Record<string, string | null> = Object.fromEntries(safe.map((b) => [b, null]));
-      if (err) onError?.(describeWslError(err, distro));
-      if (!err) for (const line of String(stdout).split(/\r?\n/)) {
-        const [b, p] = line.split('\t');
-        if (b && b in out) out[b] = p?.trim() || null;
+      if (err) {
+        const e = err as Error & { killed?: boolean; code?: unknown };
+        onError?.(describeWslError(wslFailure(err), distro), { timedOut: !!e.killed || e.code === 'ETIMEDOUT' });
+        resolve(out);
+        return;
       }
+      let answered = 0;
+      for (const line of stdout.toString('utf8').split(/\r?\n/)) {
+        const [b, p] = line.split('\t');
+        if (b && b in out) { out[b] = p?.trim() || null; answered++; }
+      }
+      if (safe.length && !answered) onError?.(`WSL (${distro}) gave no answer`, { timedOut: false });
       resolve(out);
     });
   });
+}
+
+/** What checkBinInDistro found: a bin that is there, one that is not, or no
+ *  answer from WSL (`error`), which says nothing about the bin. */
+export type BinCheck = { found: true } | { found: false; error?: string };
+
+/** How long a bin found in a distro is trusted without asking again. */
+export const BIN_FOUND_TTL_MS = 10 * 60_000;
+const binsFound = new Map<string, number>();
+/** How long a distro whose probe timed out is taken as "not answering". */
+export const WSL_SILENT_MS = 45_000;
+const silentDistros = new Map<string, { until: number; error: string }>();
+
+/**
+ * Is `bin` installed inside `distro`? For a spawn's fail-fast check. A probe
+ * that fails fast (wsl.exe busy under load) is retried once, and if it fails
+ * again the error is returned instead of "not installed", which sent the user
+ * to install a CLI they already had. A probe that timed out is not retried
+ * (spawn requests are handled one after another: two 45 s waits per request
+ * blocked the whole queue), and the distro is taken as not answering for
+ * WSL_SILENT_MS, so the rest of the queue fails fast with the same error.
+ * A bin found is remembered for BIN_FOUND_TTL_MS: many spawns ask WSL once.
+ */
+export async function checkBinInDistro(
+  distro: string,
+  bin: string,
+  probe: typeof probeInDistro = probeInDistro,
+  now: () => number = Date.now
+): Promise<BinCheck> {
+  const dkey = distro.toLowerCase();
+  const key = `${dkey}\n${bin}`;
+  const at = binsFound.get(key);
+  if (at !== undefined && now() - at < BIN_FOUND_TTL_MS) return { found: true };
+  const silent = silentDistros.get(dkey);
+  if (silent && now() < silent.until) return { found: false, error: silent.error };
+  let error = '';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const failure: { message?: string; timedOut?: boolean } = {};
+    const r = await probe(distro, [bin], (m, info) => { failure.message = m; failure.timedOut = !!info?.timedOut; });
+    if (failure.message === undefined) {
+      silentDistros.delete(dkey);
+      if (!r[bin]) return { found: false };
+      binsFound.set(key, now());
+      return { found: true };
+    }
+    error = failure.message;
+    if (failure.timedOut) {
+      silentDistros.set(dkey, { until: now() + WSL_SILENT_MS, error });
+      break;
+    }
+  }
+  return { found: false, error };
 }
 
 /** How to install a tool inside a WSL distro (Ubuntu/Debian), when that
@@ -228,19 +349,77 @@ export const WSL_INSTALL: Record<string, string> = {
   bubblewrap: 'sudo apt update && sudo apt install -y bubblewrap socat'
 };
 
+/** Prints $HOME on a line of its own: the login shell may print first
+ *  (a ~/.profile that echoes a greeting, without a newline even). */
+const HOME_SCRIPT = 'printf \'\\n%s\\n\' "$HOME"';
+
+/** $HOME out of HOME_SCRIPT's output: the last line that is an absolute
+ *  path, so whatever a noisy profile printed before it is skipped. */
+export function parseHomeOutput(out: string): string | null {
+  const lines = out.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('/'));
+  return lines.length ? lines[lines.length - 1].replace(/(.)\/+$/, '$1') : null;
+}
+
+/** Linux home per distro, once found. */
 const homes = new Map<string, string>();
+/** When finding a distro's home last failed. After a failure the sync path
+ *  never calls wsl.exe again (a hung WSL froze the UI for its 30 s timeout on
+ *  every retry); a retry runs in the background (distroHomeAsync) once
+ *  HOME_RETRY_MS has passed, so a failure does not stick for the session. */
+const homeFailedAt = new Map<string, number>();
+export const HOME_RETRY_MS = 60_000;
+const homeInflight = new Map<string, Promise<string | null>>();
+
+/** The user's home in `distro` as a Linux path (cached), or null when WSL
+ *  did not answer. Sync, and blocks only on the first lookup: prefer
+ *  distroHomeAsync where a promise will do. */
+export function distroHome(
+  distro: string,
+  run: (distro: string) => string = (d) => runInDistro(d, 'sh', ['-c', HOME_SCRIPT]),
+  now: number = Date.now(),
+  retry: (distro: string) => void = (d) => { void distroHomeAsync(d); }
+): string | null {
+  const cached = homes.get(distro);
+  if (cached) return cached;
+  const failed = homeFailedAt.get(distro);
+  if (failed !== undefined) {
+    if (now - failed >= HOME_RETRY_MS) retry(distro);
+    return null;
+  }
+  let home: string | null = null;
+  try { home = parseHomeOutput(run(distro)); } catch { home = null; }
+  return rememberHome(distro, home, now);
+}
+
+/** distroHome without blocking the main process. One lookup per distro at a
+ *  time: callers while it runs share its answer. */
+export function distroHomeAsync(
+  distro: string,
+  run: (distro: string) => Promise<string> = (d) => runInDistroAsync(d, 'sh', ['-c', HOME_SCRIPT])
+): Promise<string | null> {
+  const cached = homes.get(distro);
+  if (cached) return Promise.resolve(cached);
+  const running = homeInflight.get(distro);
+  if (running) return running;
+  const p = (async () => {
+    let home: string | null = null;
+    try { home = parseHomeOutput(await run(distro)); } catch { home = null; }
+    return rememberHome(distro, home, Date.now());
+  })().finally(() => homeInflight.delete(distro));
+  homeInflight.set(distro, p);
+  return p;
+}
+
+function rememberHome(distro: string, home: string | null, now: number): string | null {
+  if (home) { homes.set(distro, home); homeFailedAt.delete(distro); } else homeFailedAt.set(distro, now);
+  return home;
+}
+
 /** The user's home in `distro` as a Windows UNC path (cached), or null when
  *  WSL does not answer. */
 export function distroHomeUnc(distro: string): string | null {
-  const cached = homes.get(distro);
-  if (cached) return cached;
-  try {
-    const home = runInDistro(distro, 'sh', ['-c', 'printf %s "$HOME"']);
-    if (!home.startsWith('/')) return null;
-    const unc = toWslUnc(distro, home);
-    homes.set(distro, unc);
-    return unc;
-  } catch { return null; }
+  const home = distroHome(distro);
+  return home ? toWslUnc(distro, home) : null;
 }
 
 /** The stdin wslSecretRun reads its secrets from. */
@@ -316,7 +495,11 @@ export function listDistros(): Promise<{ ok: boolean; distros: string[]; error?:
 /** Run a command inside a distro and return its stdout (throws on failure). */
 export function runInDistro(distro: string, cmd: string, args: string[], cwd = '~'): string {
   const c = wslCommand(distro, cwd, cmd, args);
-  return execFileSync(c.file, c.args, { encoding: 'utf8', windowsHide: true, timeout: 30_000 }).trim();
+  try {
+    return execFileSync(c.file, c.args, { encoding: 'buffer', windowsHide: true, timeout: 30_000 }).toString('utf8').trim();
+  } catch (e) {
+    throw wslFailure(e);
+  }
 }
 
 /** runInDistro without blocking: for anything the main process does while
@@ -324,8 +507,8 @@ export function runInDistro(distro: string, cmd: string, args: string[], cwd = '
 export function runInDistroAsync(distro: string, cmd: string, args: string[], cwd = '~'): Promise<string> {
   const c = wslCommand(distro, cwd, cmd, args);
   return new Promise((resolve, reject) => {
-    execFile(c.file, c.args, { encoding: 'utf8', windowsHide: true, timeout: 30_000 }, (err, stdout) => {
-      if (err) reject(err); else resolve(String(stdout).trim());
+    execFile(c.file, c.args, { encoding: 'buffer', windowsHide: true, timeout: 30_000 }, (err, stdout) => {
+      if (err) reject(wslFailure(err)); else resolve(stdout.toString('utf8').trim());
     });
   });
 }
@@ -355,16 +538,19 @@ export async function wslAgentTmpDir(distro: string): Promise<string | null> {
 
 /**
  * Create `~/offices/<name>` inside `distro` and return its Windows (UNC) path.
- * The name is reduced to a safe folder name.
+ * The name is reduced to a safe folder name. Async: wsl.exe may take seconds
+ * (or start the distro), and a sync call froze every window meanwhile.
  */
-export function createWslOffice(distro: string, name: string): { ok: boolean; path?: string; error?: string } {
+export async function createWslOffice(distro: string, name: string, run: typeof runInDistroAsync = runInDistroAsync): Promise<{ ok: boolean; path?: string; error?: string }> {
   const folder = name.trim().replace(/[^A-Za-z0-9 ._-]+/g, '').replace(/\s+/g, '-').slice(0, 60);
   if (!folder || folder.startsWith('.')) return { ok: false, error: 'give the office a name' };
   try {
-    const home = runInDistro(distro, 'sh', ['-c', 'printf %s "$HOME"']);
-    if (!home.startsWith('/')) return { ok: false, error: `could not find your home folder in ${distro}` };
-    const linux = `${home}/offices/${folder}`;
-    runInDistro(distro, 'mkdir', ['-p', linux]);
+    // Asked here rather than through distroHomeAsync: a failure keeps its reason.
+    const home = homes.get(distro)
+      ?? rememberHome(distro, parseHomeOutput(await run(distro, 'sh', ['-c', HOME_SCRIPT])), Date.now());
+    if (!home) return { ok: false, error: `could not find your home folder in ${distro}` };
+    const linux = `${home === '/' ? '' : home}/offices/${folder}`;
+    await run(distro, 'mkdir', ['-p', linux]);
     return { ok: true, path: toWslUnc(distro, linux) };
   } catch (e) {
     return { ok: false, error: `${distro}: ${describeWslError(e, distro)}` };

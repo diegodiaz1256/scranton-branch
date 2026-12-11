@@ -20,7 +20,7 @@
  */
 import { messageBody } from '../shared/messageBody';
 import { mkdir as mkdirAsync, readdir as readdirAsync, readFile as readFileAsync, stat as statAsync, writeFile as writeFileAsync } from 'node:fs/promises';
-import { gitInvocation, linuxizeText, parseWslPath, runInDistro, runInDistroAsync, toWslUnc, type WslLocation, distroHomeUnc } from './wsl';
+import { gitInvocation, linuxizeText, parseWslPath, runInDistro, runInDistroAsync, toWslUnc, type WslLocation, distroHome, distroHomeUnc } from './wsl';
 import {
   existsSync, mkdirSync, readFileSync, writeFileSync, renameSync,
   readdirSync, statSync, lstatSync, realpathSync, rmSync, appendFileSync,
@@ -259,6 +259,8 @@ export interface TempHiring {
   /** Epoch ms of the hiring: only a done authored after it counts. */
   spawnedAt: number;
   baseBranch: string;
+  /** The commit its worktree was cut from (ahead-of-base is counted from it). */
+  baseSha?: string;
   tokenCap?: number;
   objective?: string;
   slack?: { channel: string; thread_ts: string };
@@ -272,6 +274,10 @@ export interface TempHiring {
   /** The agent whose access it was given (its parent, or the agent a trigger
    *  cloned): re-applied when the temp is restored, so it never runs with more. */
   accessFrom?: string;
+  /** Let go for good without a done of its own (archive request, idle or
+   *  token-cap reap, a manual stop) or with one. Like a done, it keeps the temp
+   *  from being started again unless the human reopens it (tempRevival). */
+  released?: boolean;
 }
 
 /** One entry of an agent's MCP config: a stdio server it runs itself, or a
@@ -964,19 +970,13 @@ export class HiveManager {
   private guardPolicies = new Map<string, GuardPolicy>();
   proxyPortFor(agentId: string): number | undefined { return this.proxyPorts.get(agentId); }
 
-  private distroHomes = new Map<string, string>();
   /** The home folder the agents' CLIs use: the Windows profile, or the
-   *  distro user's home (as a \\wsl.localhost path) on a WSL floor. */
+   *  distro user's home (as a \\wsl.localhost path) on a WSL floor. While
+   *  WSL does not answer, /root stands in, uncached (wsl.ts distroHome). */
   private userHome(): string {
     const w = this.wslRoot();
     if (!w) return homedir();
-    let h = this.distroHomes.get(w.distro);
-    if (!h) {
-      try { h = runInDistro(w.distro, 'sh', ['-c', 'printf %s "$HOME"']); } catch { h = ''; }
-      if (!h.startsWith('/')) h = '/root';
-      this.distroHomes.set(w.distro, h);
-    }
-    return toWslUnc(w.distro, h);
+    return toWslUnc(w.distro, distroHome(w.distro) ?? '/root');
   }
 
   /** The human's key folders (~/.ssh, ~/.gnupg…) where agents run, hidden
@@ -5235,8 +5235,10 @@ process.stdin.on('end', () => {
   // A tool call waits for the office's answer (retrying a few seconds while
   // the app restarts); with none, officeOffline decides (hookOffline.ts).
   // Every other event goes on at once: a dead app never stops the agent.
+  // 20s from process start: Codex shares this shim and kills a hook at 30s,
+  // and a killed hook lets the call through.
   const pre = payload.hook_event_name === 'PreToolUse';
-  officeAsk(net.createConnection, sock, payload, pre ? 8000 : 5000, pre ? 3 : 1, (resp) => {
+  officeAsk(net.createConnection, sock, payload, pre ? officeBudget(20000) : 5000, pre ? 10 : 1, (resp) => {
     if (resp) process.stdout.write(resp);
     else if (pre) {
       const why = officeOffline(payload.tool_name, payload.tool_input, payload.cwd);
@@ -5302,7 +5304,7 @@ process.stdin.on('end', () => {
   };
   // No answer to a tool call: officeOffline decides (hookOffline.ts).
   const pre = event === 'PreToolUse';
-  officeAsk(net.createConnection, sock, payload, pre ? 8000 : 5000, pre ? 3 : 1, (r) => {
+  officeAsk(net.createConnection, sock, payload, pre ? officeBudget(25000) : 5000, pre ? 10 : 1, (r) => {
     if (r) { resp = r; return done(); }
     const why = pre ? officeOffline(tc.name, tc.args, payload.cwd) : null;
     if (why) { try { process.stdout.write(JSON.stringify({ decision: 'deny', reason: why })); } catch (_) {} }
@@ -5364,7 +5366,7 @@ function ask(payload) {
   return new Promise(function (resolve) {
     payload.agent_id = payload.agent_id || AGENT;
     if (SID && !payload.session_id) payload.session_id = SID;
-    officeAsk(net.createConnection, SOCK, payload, 8000, 3, function (resp) {
+    officeAsk(net.createConnection, SOCK, payload, 25000, 10, function (resp) {
       if (!resp) return resolve(officeOffline(payload.tool_name, payload.tool_input));
       try { var r = JSON.parse(resp); var h = r.hookSpecificOutput; resolve(h && h.permissionDecision === 'deny' ? (h.permissionDecisionReason || 'Refused by the office.') : null); }
       catch (e) { resolve(officeOffline(payload.tool_name, payload.tool_input)); }
@@ -5461,7 +5463,7 @@ function ask(payload) {
   return new Promise((resolve) => {
     payload.agent_id = payload.agent_id || AGENT;
     if (SID && !payload.session_id) payload.session_id = SID;
-    officeAsk(createConnection, SOCK, payload, 8000, 3, (resp) => {
+    officeAsk(createConnection, SOCK, payload, 25000, 10, (resp) => {
       if (!resp) return resolve(officeOffline(payload.tool_name, payload.tool_input));
       try { const h = JSON.parse(resp).hookSpecificOutput; resolve(h && h.permissionDecision === 'deny' ? (h.permissionDecisionReason || 'Refused by the office.') : null); }
       catch (e) { resolve(officeOffline(payload.tool_name, payload.tool_input)); }
@@ -5792,8 +5794,9 @@ process.stdin.on('end', () => {
     process.exit(0);
   };
   // No answer to a tool call: officeOffline decides (hookOffline.ts).
+  // Gemini kills a hook at 30s (installGeminiHooks): 20s from process start.
   const pre = payload.hook_event_name === 'PreToolUse';
-  officeAsk(net.createConnection, sock, payload, pre ? 8000 : 5000, pre ? 3 : 1, (r) => {
+  officeAsk(net.createConnection, sock, payload, pre ? officeBudget(20000) : 5000, pre ? 10 : 1, (r) => {
     if (r) { resp = r; return done(); }
     const why = pre ? officeOffline(payload.tool_name, payload.tool_input, payload.cwd) : null;
     if (why) { try { process.stdout.write(JSON.stringify({ decision: 'deny', reason: why })); } catch (_) {} }
@@ -5866,8 +5869,10 @@ process.stdin.on('end', () => {
     process.exit(0);
   };
   // No answer to a tool call: officeOffline decides (hookOffline.ts).
+  // Grok kills a PreToolUse hook at its 5s default (installGrokHooks): decide
+  // within 4s of process start, or the call would go through unchecked.
   const pre = payload.hook_event_name === 'PreToolUse';
-  officeAsk(net.createConnection, sock, payload, pre ? 8000 : 5000, pre ? 3 : 1, (r) => {
+  officeAsk(net.createConnection, sock, payload, pre ? officeBudget(4000) : 5000, pre ? 10 : 1, (r) => {
     if (r) { resp = r; return done(); }
     const why = pre ? officeOffline(payload.tool_name, payload.tool_input, payload.cwd) : null;
     if (why) { try { process.stdout.write(JSON.stringify({ decision: 'deny', reason: why })); } catch (_) {} }

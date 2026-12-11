@@ -8,6 +8,7 @@
  * file answers which question and who it is for, so an agent opens only that.
  */
 
+import { HIRE_ACCENTS, HIRE_CHARACTERS, HIRE_LIMITS as L } from '../shared/hire';
 import { INBOX_RULES } from '../shared/hiveNudge';
 
 export const GENERATED_DOC_NOTICE =
@@ -311,12 +312,22 @@ its inbox. An invalid file comes back to your inbox as \`[hire manifest rejected
   "provider": "claude | codex | cursor | antigravity",
   "model": "model id (optional)",
   "character": "office cast sprite, e.g. dwight (optional)",
+  "accent": "card color, e.g. mint (optional)",
   "cwd": "/absolute/path of the folder it works in (optional; defaults to the first project)",
   "sessionId": "a Claude session id to continue with --resume (optional)",
   "isolate": false,
   "tokenCap": 0
 }
 \`\`\`
+
+Limits (characters, after trimming): \`name\` ${L.name} (required), \`description\` ${L.description},
+\`goal\` ${L.goal}, \`model\` ${L.model} (letters, digits, spaces and . _ - ( ) [ ] / : @ + only),
+\`author\` ${L.author}, \`homepage\` ${L.homepage} (https), \`cwd\` ${L.cwd}, \`sessionId\` ${L.sessionId};
+\`capabilities\` at most ${L.capabilities} tags (longer tags are cut to ${L.capabilityLength} chars), \`commandFlags\` at most ${L.commandFlags}
+(only --model, --max-turns, --output-format, --verbose). Going over a limit rejects the manifest.
+\`character\` must be one of: ${HIRE_CHARACTERS.join(', ')}. \`accent\` must be one of:
+${HIRE_ACCENTS.join(', ')}. Any other value (a name, a long text) is ignored and the default is used;
+it does not reject the manifest.
 
 \`tokenCap\` 0 means no cap. A \`cwd\` that is not a project yet is added as one when the human
 confirms. Write several manifests to propose several hires: the human reviews them one after another,
