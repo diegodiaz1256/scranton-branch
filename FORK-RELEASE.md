@@ -1,9 +1,17 @@
-# Scranton Branch 1.3.2
+# Scranton Branch 1.3.3
 
 ## What's new
 
-- **pi agents on a WSL floor start, whatever their folder.** An agent given a Windows folder (`C:\…`) on a WSL floor was started on Windows while the office had prepared it for the distro, and pi's sandbox ended in "the command line is too long". A WSL floor's agents now all run in its distro, a Windows folder as `/mnt/c/…`.
-- **pi sessions restore.** pi saves a session only once its model has answered; restoring an agent whose session was never saved asked pi for a file that did not exist, and it closed at once. It now starts fresh.
+- **WSL hooks keep answering under load.** Under heavy load (Docker, a busy VM) agents in WSL had every Bash call refused for minutes, because one slow answer from the WSL bridge counted as "the office did not answer". The hook now retries within each CLI's own hook timeout, the bridge recovers from failed connects, start timeouts and relaunches, and a toast tells you when misses pile up.
+- **Agents in WSL come back after WSL restarts.** When the distro stops (`wsl --shutdown`, an update, an idle VM), the app starts it again and resumes its agents, with a backoff and a limit; temps are not revived. The bridge sends a heartbeat and is relaunched when it hangs, and the status poll no longer blocks the window on `wsl.exe`.
+- **A failed WSL probe is not "not installed".** A probe that timed out or failed no longer rejects a spawn with "engine CLI is not installed inside WSL". WSL paths with spaces, distros whose names share a prefix, a `~/.profile` that prints, and files dropped on a WSL terminal are now translated correctly.
+- **Git in WSL projects is faster.** Read-only git calls run without a login shell and are batched into one `wsl.exe`, so the Git tab and the IDE panel no longer pile up processes on a busy VM.
+- **One hire, one agent.** A start slower than the spawn watchdog is adopted instead of hired a second time, and agents archived at startup that the roster never knew are shown. A worker restarted in place keeps its context, and its task is sent again only when it really came back in a fresh session.
+- **Mail arrives in the order it was sent.** A "cancel X" can no longer overtake the "do X" before it. An agent busy in a turn hears about new mail, mail to a replaced agent follows it to its successor, and terminal control sequences are stripped from mail typed into an agent's terminal.
+- **Sandboxed Bash no longer fails on placeholder races.** The intermittent `bwrap: Can't find source path …` errors are gone: the sandbox lists only control files that exist, and the office keeps real `.mcp.json` and `.claude/launch.json` files in its shared folders. Configs another agent left in a pi, OpenCode, Codex or Crush folder are wiped when that agent starts.
+- **Agents cannot write other agents' folders.** A worker's sandbox writes only its own folder, `research/`, `lists/`, its working folder and its extra folders. The orchestrator keeps the hive root but cannot write into agents' folders.
+- **Security: the app no longer follows links agents plant.** The app itself runs without a sandbox; everything it reads, moves or writes in agents' folders, `research/` and `lists/` now refuses to follow a symlink, junction or hard link. Instruction files a CLI would load (`CLAUDE.md`, `.claude`, `AGENTS.md`, `GEMINI.md` and the like) left in `research/` or `lists/` are set aside before the orchestrator starts.
+- **Anonymizer fixes.** The anonymizer core (not switched on yet) no longer lets a host after `@`, Codex custom tool calls, token-count requests or documentation-range IPs through, keeps big numbers in tool arguments intact, and leaves version numbers alone.
 
 ## License
 
@@ -13,6 +21,7 @@ From 1.0.0 Scranton Branch is licensed under the **Apache License 2.0**. If you 
 
 | Version | Highlights |
 |---|---|
+| 1.3.2 | pi agents on a WSL floor start whatever their folder, pi sessions restore. |
 | 1.3.1 | pi agents start on WSL again, mirrored networking recognised, Deliverables lists documents and opens faster. |
 | 1.3.0 | Any agent can start temps, agents export to a file, context cleared on a task switch, prompts no longer sit unsent. |
 | 1.2.1 | Project folder names on Windows and WSL, costs closer to real, a quieter breaker, no standup on new installs. |
@@ -54,26 +63,26 @@ From 1.0.0 Scranton Branch is licensed under the **Apache License 2.0**. If you 
 ### macOS
 | | |
 |---|---|
-| Universal (Apple Silicon + Intel) | [`Scranton-Branch-1.3.2-mac-universal.dmg`](https://github.com/diegodiaz1256/scranton-branch/releases/latest/download/Scranton-Branch-1.3.2-mac-universal.dmg) |
+| Universal (Apple Silicon + Intel) | [`Scranton-Branch-1.3.3-mac-universal.dmg`](https://github.com/diegodiaz1256/scranton-branch/releases/latest/download/Scranton-Branch-1.3.3-mac-universal.dmg) |
 
 ### Windows
 | | |
 |---|---|
-| Installer (x64), *recommended* | [`Scranton-Branch-1.3.2-win-x64-setup.exe`](https://github.com/diegodiaz1256/scranton-branch/releases/latest/download/Scranton-Branch-1.3.2-win-x64-setup.exe) |
-| Portable (x64, no install) | [`Scranton-Branch-1.3.2-win-x64-portable.exe`](https://github.com/diegodiaz1256/scranton-branch/releases/latest/download/Scranton-Branch-1.3.2-win-x64-portable.exe) |
+| Installer (x64), *recommended* | [`Scranton-Branch-1.3.3-win-x64-setup.exe`](https://github.com/diegodiaz1256/scranton-branch/releases/latest/download/Scranton-Branch-1.3.3-win-x64-setup.exe) |
+| Portable (x64, no install) | [`Scranton-Branch-1.3.3-win-x64-portable.exe`](https://github.com/diegodiaz1256/scranton-branch/releases/latest/download/Scranton-Branch-1.3.3-win-x64-portable.exe) |
 
 ### Linux
 | | |
 |---|---|
-| AppImage (x86_64) | [`Scranton-Branch-1.3.2-linux-x86_64.AppImage`](https://github.com/diegodiaz1256/scranton-branch/releases/latest/download/Scranton-Branch-1.3.2-linux-x86_64.AppImage) |
-| Server, no GUI (x64) | [`scranton-branch-server-1.3.2-linux-x64.tar.gz`](https://github.com/diegodiaz1256/scranton-branch/releases/latest/download/scranton-branch-server-1.3.2-linux-x64.tar.gz) |
-| Server, no GUI (arm64) | [`scranton-branch-server-1.3.2-linux-arm64.tar.gz`](https://github.com/diegodiaz1256/scranton-branch/releases/latest/download/scranton-branch-server-1.3.2-linux-arm64.tar.gz) |
+| AppImage (x86_64) | [`Scranton-Branch-1.3.3-linux-x86_64.AppImage`](https://github.com/diegodiaz1256/scranton-branch/releases/latest/download/Scranton-Branch-1.3.3-linux-x86_64.AppImage) |
+| Server, no GUI (x64) | [`scranton-branch-server-1.3.3-linux-x64.tar.gz`](https://github.com/diegodiaz1256/scranton-branch/releases/latest/download/scranton-branch-server-1.3.3-linux-x64.tar.gz) |
+| Server, no GUI (arm64) | [`scranton-branch-server-1.3.3-linux-arm64.tar.gz`](https://github.com/diegodiaz1256/scranton-branch/releases/latest/download/scranton-branch-server-1.3.3-linux-arm64.tar.gz) |
 
 Server: unpack, then run `sudo ./install.sh`. Setup, Docker and secrets are in [SERVER.md](https://github.com/diegodiaz1256/scranton-branch/blob/main/SERVER.md).
 
 Builds are not code-signed yet: macOS asks you to allow the app in System Settings → Privacy & Security, and Windows SmartScreen asks you to confirm ("More info" → "Run anyway").
 
-Source: [`v1.3.2`](https://github.com/diegodiaz1256/scranton-branch/archive/refs/tags/v1.3.2.tar.gz)
+Source: [`v1.3.3`](https://github.com/diegodiaz1256/scranton-branch/archive/refs/tags/v1.3.3.tar.gz)
 
 ## About Scranton Branch
 

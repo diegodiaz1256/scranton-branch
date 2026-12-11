@@ -1,3 +1,4 @@
-- pi agents in a Windows folder on a WSL floor start again, inside the distro.
-- Restoring a pi agent whose session was never saved starts it fresh.
-- Claude agents in a Windows folder on a WSL floor keep their cost and history.
+- WSL agents keep working under load and come back after WSL restarts.
+- Hive mail arrives in send order, and a slow start no longer hires twice.
+- Agents cannot write other agents' folders or make the app follow their links.
+- Sandboxed Bash no longer fails on placeholder races.
