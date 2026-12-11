@@ -26,8 +26,8 @@ test('the disk is read-only except the writable set; /tmp is private; credential
   const exists = (p) => ['/home/u/.ssh', '/home/u/.aws', '/home/u/.pi/agent/auth.json'].includes(p);
   const a = bwrapArgs({ writable: ['/home/u/office/hive/agents/jim', '/home/u/office/hive', '/home/u/project/'], writableFiles: ['/home/u/.pi/agent/auth.json'], home: '/home/u' }, exists);
   assert.deepEqual(a.slice(0, 10), ['--die-with-parent', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp']);
-  assert.deepEqual(pairs(a, '--bind-try'), ['/home/u/office/hive/agents/jim', '/home/u/office/hive', '/home/u/project']);
-  assert.deepEqual(pairs(a, '--bind'), ['/home/u/.pi/agent/auth.json'], 'the pi login it refreshes');
+  assert.deepEqual(pairs(a, '--bind-try'), ['/home/u/office/hive/agents/jim', '/home/u/office/hive', '/home/u/project', '/home/u/.pi/agent/auth.json'], 'the writable set, then the pi login it refreshes');
+  assert.deepEqual(pairs(a, '--bind'), [], 'every bind is a -try: a mount point gone since the check never stops bwrap');
   assert.deepEqual(pairs(a, '--tmpfs'), ['/tmp', '/home/u/.ssh', '/home/u/.aws'], 'only existing credential folders are hidden');
   assert.ok(a.lastIndexOf('--bind-try') < a.indexOf('/home/u/.ssh'), 'hidden after the writable binds');
   assert.ok(!a.includes('--unshare-net'), 'host network: the model API and the app\'s loopback services');

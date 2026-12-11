@@ -67,7 +67,7 @@ test('a pi custodian: netgate around bubblewrap with no network, own folder and 
   // Plus, on Linux itself, the folder of the app's hook socket (a Unix socket there).
   assert.deepEqual(binds.slice(2), process.platform === 'win32' ? [] : [lin(path.dirname(hive.sockPath()))], 'nothing else');
   assert.ok(pairs(bwrap, '--tmpfs').includes(lin(deny[0])), 'another vault hidden');
-  assert.equal(pairs(bwrap, '--bind').length, 0, 'no write into the user\'s pi login');
+  assert.ok(!binds.some((b) => b.endsWith('/.pi/agent/auth.json')) && pairs(bwrap, '--bind').length === 0, 'no write into the user\'s pi login');
   assert.equal(inj.wrap[inner + 1], gateDir);
 
   assert.equal(inj.env.HIVE_GUARD_STRICT, '1');

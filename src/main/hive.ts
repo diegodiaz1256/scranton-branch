@@ -41,6 +41,7 @@ import {
   type AgentProvider
 } from '../shared/agentProvider';
 import { MCP_CATALOG } from '../shared/mcpCatalog';
+import { CODEX_HOME_FOREIGN, ensureGuardedFiles, OFFICE_GUARDED_FILES, ownFolder, removeNoFollow, writeOwnFile } from './sandboxGuardedFiles';
 import { GENERATED_DOC_NOTICE, PROTOCOL_DIR, protocolFiles } from './protocolDocs';
 import { connectionsPromptLine, envPromptLine, type PromptConnection } from '../shared/agentConnections';
 import type { Access } from '../shared/connectionAccess';
@@ -1126,7 +1127,7 @@ export class HiveManager {
     // committed on every change — a secret written there would be permanent.
     // log.jsonl gets the structured, non-sensitive fields; the dump stays local.
     // usage-alerts.json: which usage-window notices were sent (usageAlerts.ts).
-    const want = ['fleet.json', 'hooks.sock', 'cost-ledger.jsonl', 'crashes/', '.DS_Store', '.mcp.json', 'usage-alerts.json'];
+    const want = ['fleet.json', 'hooks.sock', 'cost-ledger.jsonl', 'crashes/', '.DS_Store', '.mcp.json', '.claude/launch.json', 'usage-alerts.json'];
     let lines: string[] = [];
     if (existsSync(gitignore)) { try { lines = readFileSync(gitignore, 'utf8').split('\n'); } catch { lines = []; } }
     const missing = want.filter((w) => !lines.includes(w));
@@ -1140,11 +1141,9 @@ export class HiveManager {
     // mount ("bwrap: Can't get type of source …/hive/.mcp.json"). With the file
     // in place the sandbox mounts it read-only and never creates or removes it.
     // It declares no servers; agents get theirs through --mcp-config.
-    const mcpJson = join(root, '.mcp.json');
-    // An empty one is a placeholder a sandbox left behind: fill it in.
-    let mcpSize = -1;
-    try { mcpSize = statSync(mcpJson).size; } catch { /* missing */ }
-    if (mcpSize <= 0) { try { writeFileSync(mcpJson, '{ "mcpServers": {} }\n', 'utf8'); } catch { /* next bootstrap */ } }
+    // An empty one is a placeholder a sandbox left behind: filled in. The same
+    // for the other files the sandbox guards (sandboxGuardedFiles.ts).
+    ensureGuardedFiles(root, OFFICE_GUARDED_FILES);
 
     // The hook shim: a dumb pipe between a `claude` hook and our UDS. Refreshed
     // on every bootstrap so it tracks code changes.
@@ -1766,8 +1765,10 @@ export class HiveManager {
       const settingsPath = join(dir, 'settings.json');
       const requireSandbox = await this.sandboxAvailable();
       const creds = this.credentialHomePaths(opts.lockdown ? [] : opts.exposeCredentials);
+      // Placeholders are bubblewrap's (Linux, a WSL floor): only where it runs.
+      if (requireSandbox && !opts.lockdown && !unsandboxed) this.guardSharedDirs(root, opts.extraWritableDirs);
       const settings = this.hookSettings(shim, opts.theme, opts.lockdown ? custodianWriteRoots(dir, opts.vaults ?? []) : this.sandboxWritableDirs(meta, dir, root, opts.extraWritableDirs), requireSandbox || !!opts.lockdown, opts.brokerUrl, [...(opts.denyDirs ?? []), ...this.keyHomeDirs(), ...creds.dirs], !!opts.lockdown,
-        { now: this.controlPathsNow(root, meta.cwd), patterns: this.controlPaths(root, meta.cwd) }, creds.files) as { sandbox?: unknown };
+        { now: this.controlPathsNow(root, meta.cwd, [settingsPath]), patterns: this.controlPaths(root, meta.cwd) }, creds.files) as { sandbox?: unknown };
       // Run without sandbox: off, said outright (a project's settings cannot
       // turn it back on for it either). Its permission rules stay.
       if (unsandboxed) settings.sandbox = { enabled: false };
@@ -2106,12 +2107,23 @@ export class HiveManager {
   }
 
   /** controlPaths with `*` spelled out for every agent folder there is now:
-   *  the sandbox's denyWrite takes real paths only. */
-  private controlPathsNow(root: string, cwd?: string): string[] {
+   *  the sandbox's denyWrite takes real paths only.
+   *  In the agents' folders, only the files that exist (or that this spawn is
+   *  about to write: `writing`). For a missing one, Claude Code's sandbox
+   *  creates an empty placeholder on every Bash call, mounts it read-only and
+   *  removes it afterwards. Every agent listed every other agent's control
+   *  files, so one agent's cleanup deleted the placeholder another agent's
+   *  bubblewrap was about to mount ("bwrap: Can't get type of source
+   *  …/agents/<id>/.gemini-hive") and that Bash call failed. A missing control
+   *  stays refused by the Edit(...) rules and the path guard, which take the
+   *  patterns (controlPaths). */
+  private controlPathsNow(root: string, cwd?: string, writing: string[] = []): string[] {
     let ids: string[] = [];
     try { ids = readdirSync(join(root, 'agents'), { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch { /* none yet */ }
     const star = `${sep}*${sep}`;
-    return this.controlPaths(root, cwd).flatMap((p) => p.includes(star) ? ids.map((id) => p.replace(star, `${sep}${id}${sep}`)) : [p]);
+    return this.controlPaths(root, cwd).flatMap((p) => p.includes(star)
+      ? ids.map((id) => p.replace(star, `${sep}${id}${sep}`)).filter((q) => writing.includes(q) || existsSync(q))
+      : [p]);
   }
 
   /** Claude Code settings that route every relevant hook through the shim.
@@ -2127,6 +2139,28 @@ export class HiveManager {
   private sandboxWritableDirs(meta: AgentMeta, dir: string, root: string, extra?: string[]): string[] {
     const out = [dir, root, ...(extra ?? [])].filter((d) => typeof d === 'string' && d.length > 0);
     return Array.from(new Set(out));
+  }
+
+  /** Real files where Claude Code's sandbox would otherwise put placeholders
+   *  (sandboxGuardedFiles.ts), in the office's own folders that agents share:
+   *  the hive root and the extra writable folders (the palace).
+   *
+   *  Known limits, on purpose:
+   *  - Nothing is written into a project checkout, an agent's worktree
+   *    included: a worktree's .git/info/exclude is the repository's shared
+   *    one, so excluding an .mcp.json there would hide the human's own in
+   *    their main checkout. A worktree keeps the race between one agent's
+   *    parallel Bash calls.
+   *  - Agents that share a cwd without a worktree still share the sandbox's
+   *    placeholders there: <cwd>/.mcp.json, .claude/launch.json and
+   *    .claude/settings*.json. The last two stay in denyWrite even when
+   *    missing (controlPaths): a settings.local.json an agent wrote would widen
+   *    the next session's sandbox, so that race is the price of security.
+   *  - An agent started before this ran keeps its old settings (and denyWrite
+   *    list) until it is restarted. */
+  private guardSharedDirs(root: string, extra: string[] = []): void {
+    ensureGuardedFiles(root, OFFICE_GUARDED_FILES);
+    for (const d of extra) if (typeof d === 'string' && d.length > 0) ensureGuardedFiles(d, OFFICE_GUARDED_FILES);
   }
 
   /** Office skills (shared/skillRequests.ts): <hive>/skills/office.json, the
@@ -2245,7 +2279,7 @@ export class HiveManager {
     // (patterns, so an agent hired later is covered; the rule also follows a
     // symlink to them). Verified on claude 2.1.310 in bypass mode.
     const slash = (p: string) => this.forAgent(p).replace(/\\/g, '/');
-    const controlDeny = this.winAgents() ? [] : controls.patterns.map((p) => `Edit(/${slash(p)}${/[\\/](?:bin|\.gemini-hive|extensions|plugins?)$/.test(p) ? '/**' : ''})`);
+    const controlDeny = this.winAgents() ? [] : controls.patterns.map((p) => `Edit(/${slash(p)}${/[\\/](?:bin|\.gemini-hive|extensions|plugins?|tools?|skills|prompts|rules|packages)$/.test(p) ? '/**' : ''})`);
     // The sandbox gives Bash its own network: the app's loopback broker is
     // reachable only through the sandbox proxy, and only where allowed. The
     // hive's commands (sb-api, sb-run, sb-browse) go through that proxy
@@ -3802,9 +3836,12 @@ export class HiveManager {
     const home = join(dir, '.gemini-hive');
     const settingsPath = join(home, 'system-settings.json');
     try {
-      mkdirSync(home, { recursive: true });
+      // Gemini reads only these two files from here (the settings path is
+      // handed to it; its home stays the user's), both rewritten every spawn.
+      // Written without following a link someone else left in their place.
+      ownFolder(home);
       const shim = join(home, 'gemini-hook.cjs');
-      writeFileSync(shim, GEMINI_HOOK_SHIM, 'utf8');
+      writeOwnFile(shim, GEMINI_HOOK_SHIM);
       const hook = (name: string, matcher?: string) => ({
         ...(matcher ? { matcher } : {}),
         sequential: true,
@@ -3827,7 +3864,7 @@ export class HiveManager {
           AfterAgent: [hook('after-agent')]
         }
       };
-      writeFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
+      writeOwnFile(settingsPath, JSON.stringify(settings, null, 2));
     } catch (e) { console.error('[hive] installGeminiHooks failed:', e); }
     return settingsPath;
   }
@@ -3854,14 +3891,27 @@ export class HiveManager {
   private installCodexHooks(dir: string, agentId: string): string {
     const home = join(dir, '.codex');
     try {
-      mkdirSync(home, { recursive: true });
+      ownFolder(home);
       const userHome = join(this.userHome(), '.codex');
       // Symlink the user's login so the isolated home authenticates as them.
       // (config.toml is NOT symlinked — we write our own below, seeded from theirs,
       // because it must carry our [hooks] tables.) Fall back to copy where symlinks
       // need privilege (Windows). Idempotent — skip if already linked.
+      // Pre-staging: every agent's shell may write the hive root, and a missing
+      // control file is not in the sandbox's denyWrite (controlPathsNow), so
+      // another agent could have left files here before this one first ran
+      // as Codex. What Codex loads from its home that the office does not
+      // write is removed on every spawn (CODEX_HOME_FOREIGN); a login or a
+      // packages folder that is not the user's is replaced.
+      for (const name of CODEX_HOME_FOREIGN) removeNoFollow(join(home, name));
       const authSrc = join(userHome, 'auth.json');
       const authDest = join(home, 'auth.json');
+      // A copy (where links need privilege) is kept while it is the same
+      // account: Codex rotates the refresh token in it, so the user's file may
+      // be the stale one.
+      // Without a login of the user's there is nothing to compare with: one
+      // made inside the agent (codex login in its terminal) stays.
+      if (existsSync(authSrc) && existsSync(authDest) && !this.sameCodexLogin(authSrc, authDest)) removeNoFollow(authDest);
       if (existsSync(authSrc) && !existsSync(authDest)) {
         try { this.linkPath(authSrc, authDest, false); }
         catch { try { copyFileSync(authSrc, authDest); } catch { /* best-effort */ } }
@@ -3869,8 +3919,10 @@ export class HiveManager {
       // The managed app-server daemon used by Codex Remote Control is launched
       // from the standalone install rooted at $CODEX_HOME/packages. Share the
       // user's installed binaries without duplicating them into every agent.
+      // Only ever a link to the user's: anything else there would be launched.
       const packagesSrc = join(userHome, 'packages');
       const packagesDest = join(home, 'packages');
+      if (!this.linksTo(packagesDest, packagesSrc)) removeNoFollow(packagesDest);
       if (existsSync(packagesSrc) && !existsSync(packagesDest)) {
         try {
           this.linkPath(packagesSrc, packagesDest, true);
@@ -3920,7 +3972,7 @@ export class HiveManager {
           config += `\n[[hooks.${ev}]]\n[[hooks.${ev}.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\ntimeout = 30\n`;
         }
       }
-      writeFileSync(join(home, 'config.toml'), config, 'utf8');
+      writeOwnFile(join(home, 'config.toml'), config);
 
       // Keep each worker's CODEX_HOME isolated while putting its rollout data
       // below Codex's standard scan roots. External usage tools can then discover
@@ -3928,6 +3980,27 @@ export class HiveManager {
       this.exposeCodexDataDirs(home, userHome, agentId);
     } catch (e) { console.error('[hive] installCodexHooks failed:', e); }
     return home;
+  }
+
+  /** `link` is a link (a junction included) that resolves to `target`. */
+  private linksTo(link: string, target: string): boolean {
+    try {
+      if (!lstatSync(link).isSymbolicLink()) return false;
+      return realpathSync(link) === realpathSync(target);
+    } catch { return false; }
+  }
+
+  /** A Codex login in the agent's home that is the user's: their link, or a
+   *  copy for the same account (same API key and ChatGPT account id). */
+  private sameCodexLogin(user: string, agent: string): boolean {
+    if (this.linksTo(agent, user)) return true;
+    try {
+      if (lstatSync(agent).isSymbolicLink()) return false;
+      const a = JSON.parse(readFileSync(user, 'utf8')) as { OPENAI_API_KEY?: unknown; tokens?: { account_id?: unknown } };
+      const b = JSON.parse(readFileSync(agent, 'utf8')) as typeof a;
+      return (a.OPENAI_API_KEY ?? null) === (b.OPENAI_API_KEY ?? null) && (a.tokens?.account_id ?? null) === (b.tokens?.account_id ?? null)
+        && (a.OPENAI_API_KEY != null || a.tokens?.account_id != null);
+    } catch { return false; }
   }
 
   private exposeCodexDataDirs(home: string, userHome: string, agentId: string): void {
@@ -4193,12 +4266,19 @@ export class HiveManager {
       // Pi discovers extensions under its agent dir; we write to the documented
       // `extensions/` location (and keep it isolated per agent).
       const extDir = join(home, 'extensions');
+      // Emptied first, on every spawn: every agent's shell may write the hive
+      // root, and a missing control file is not in the sandbox's denyWrite
+      // (controlPathsNow), so another agent could have left an extension here
+      // before this one first ran as pi. Pi would load it with this agent's
+      // rights. Only ours stays.
+      ownFolder(home);
+      removeNoFollow(extDir);
       mkdirSync(extDir, { recursive: true });
       writeFileSync(join(extDir, 'hive-bridge.js'), PI_EXTENSION, 'utf8');
       // A manifest so Pi auto-loads the extension on start (best-effort; harmless if
       // Pi ignores it). Kept minimal and hive-authored.
       const manifest = { name: 'munder-hive-bridge', version: '0.3.2', main: 'extensions/hive-bridge.js', auto: true };
-      writeFileSync(join(home, 'extensions.json'), JSON.stringify(manifest, null, 2), 'utf8');
+      writeOwnFile(join(home, 'extensions.json'), JSON.stringify(manifest, null, 2));
 
       const userPiDir = join(this.userHome(), '.pi', 'agent');
       // Your Pi login (`/login`: Claude, ChatGPT, Copilot, Gemini…) and the keys
@@ -4231,9 +4311,12 @@ export class HiveManager {
             const s = JSON.parse(data) as Record<string, unknown>;
             data = JSON.stringify(Object.fromEntries(Object.entries(s).filter(([k]) => ['defaultProvider', 'defaultModel', 'defaultThinkingLevel'].includes(k))), null, 2);
           }
-          writeFileSync(join(home, fileName), data, 'utf8');
+          writeOwnFile(join(home, fileName), data);
         } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') console.error(`[hive] installPiHooks copy ${fileName} failed:`, e);
+          // None of the user's: none here either (a settings.json someone else
+          // left could name packages or extensions for pi to load).
+          if ((e as NodeJS.ErrnoException).code === 'ENOENT') { try { removeNoFollow(join(home, fileName)); } catch { /* next spawn */ } }
+          else console.error(`[hive] installPiHooks copy ${fileName} failed:`, e);
         }
       }
     } catch (e) { console.error('[hive] installPiHooks failed:', e); }
@@ -4260,12 +4343,18 @@ export class HiveManager {
       // tui.json (current builds) and opencode.json (older builds read `theme`
       // there and migrate it; the migration skips when tui.json already exists).
       // Per-agent dir only, the user's ~/.config/opencode is never touched.
-      if (theme) {
-        mkdirSync(home, { recursive: true });
-        const choice = { theme: 'system' };
-        writeFileSync(join(home, 'tui.json'), JSON.stringify({ $schema: 'https://opencode.ai/tui.json', ...choice }, null, 2), 'utf8');
-        writeFileSync(join(home, 'opencode.json'), JSON.stringify({ $schema: 'https://opencode.ai/config.json', ...choice }, null, 2), 'utf8');
-      }
+      // Everything OpenCode loads from this dir is ours, rewritten or removed on
+      // every spawn: every agent's shell may write the hive root, and a missing
+      // control file is not in the sandbox's denyWrite (controlPathsNow), so
+      // another agent could have left a plugin, a custom tool or a config (MCP
+      // servers, permissions) here before this one first ran as OpenCode.
+      ownFolder(home);
+      for (const name of ['plugin', 'plugins', 'tool', 'tools']) removeNoFollow(join(home, name));
+      removeNoFollow(join(home, 'opencode.jsonc'));
+      const choice = theme ? { theme: 'system' } : {};
+      if (theme) writeOwnFile(join(home, 'tui.json'), JSON.stringify({ $schema: 'https://opencode.ai/tui.json', ...choice }, null, 2));
+      else removeNoFollow(join(home, 'tui.json'));
+      writeOwnFile(join(home, 'opencode.json'), JSON.stringify({ $schema: 'https://opencode.ai/config.json', ...choice }, null, 2));
       // BOTH `plugin/` and `plugins/`. OpenCode's current docs specify `plugins/`
       // (plural); older builds — and the shape this bridge was originally written
       // against — auto-load from `plugin/` (singular). Since the whole bridge is
@@ -4302,7 +4391,7 @@ export class HiveManager {
     const config = join(dir, 'crush.json');
     const data = join(dir, '.crush-data');
     try {
-      mkdirSync(data, { recursive: true });
+      ownFolder(data);
       // Override base_url → loopback for ONLY the provider whose wire-shape matches
       // the proxy (`api`): the single-upstream sidecar forwards bytes unchanged, so
       // routing a different-wire/host provider (e.g. anthropic when api='openai', or
@@ -4322,7 +4411,7 @@ export class HiveManager {
       // sits on xterm's, which follows the app theme. Set whenever the app
       // passes a theme, dark included, so both modes look the same way.
       const options = theme ? { tui: { transparent: true } } : undefined;
-      writeFileSync(config, JSON.stringify(options ? { providers, options } : { providers }, null, 2), 'utf8');
+      writeOwnFile(config, JSON.stringify(options ? { providers, options } : { providers }, null, 2));
     } catch (e) { console.error('[hive] installCrushConfig failed:', e); }
     return { config, data };
   }
