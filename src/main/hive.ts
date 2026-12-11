@@ -2169,7 +2169,9 @@ export class HiveManager {
 
   /** Real files where Claude Code's sandbox would otherwise put placeholders
    *  (sandboxGuardedFiles.ts), in the office's own folders that agents share:
-   *  the hive root and the extra writable folders (the palace).
+   *  the hive root, its shared folders (research/, lists/: checked by
+   *  sharedHiveDir first, so a link there is never written through) and the
+   *  extra writable folders (the palace).
    *
    *  Known limits, on purpose:
    *  - Nothing is written into a project checkout, an agent's worktree
