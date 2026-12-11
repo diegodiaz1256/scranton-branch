@@ -20,7 +20,7 @@
  */
 import { messageBody } from '../shared/messageBody';
 import { mkdir as mkdirAsync, readdir as readdirAsync, readFile as readFileAsync, stat as statAsync, writeFile as writeFileAsync } from 'node:fs/promises';
-import { gitInvocation, linuxizeText, parseWslPath, runInDistro, runInDistroAsync, toWslUnc, type WslLocation, distroHomeUnc } from './wsl';
+import { gitInvocation, linuxizeText, parseWslPath, runInDistro, runInDistroAsync, toWslUnc, type WslLocation, distroHome, distroHomeUnc } from './wsl';
 import {
   existsSync, mkdirSync, readFileSync, writeFileSync, renameSync,
   readdirSync, statSync, lstatSync, realpathSync, rmSync, appendFileSync,
@@ -910,19 +910,13 @@ export class HiveManager {
   private guardPolicies = new Map<string, GuardPolicy>();
   proxyPortFor(agentId: string): number | undefined { return this.proxyPorts.get(agentId); }
 
-  private distroHomes = new Map<string, string>();
   /** The home folder the agents' CLIs use: the Windows profile, or the
-   *  distro user's home (as a \\wsl.localhost path) on a WSL floor. */
+   *  distro user's home (as a \\wsl.localhost path) on a WSL floor. While
+   *  WSL does not answer, /root stands in, uncached (wsl.ts distroHome). */
   private userHome(): string {
     const w = this.wslRoot();
     if (!w) return homedir();
-    let h = this.distroHomes.get(w.distro);
-    if (!h) {
-      try { h = runInDistro(w.distro, 'sh', ['-c', 'printf %s "$HOME"']); } catch { h = ''; }
-      if (!h.startsWith('/')) h = '/root';
-      this.distroHomes.set(w.distro, h);
-    }
-    return toWslUnc(w.distro, h);
+    return toWslUnc(w.distro, distroHome(w.distro) ?? '/root');
   }
 
   /** The human's key folders (~/.ssh, ~/.gnupg…) where agents run, hidden

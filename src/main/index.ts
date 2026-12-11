@@ -93,7 +93,7 @@ import * as integrations from './integrations';
 import { applyMissionRequest, type MissionLike } from '../shared/missionRequests';
 import { cleanCustomBundles } from '../shared/roleBundles';
 import { Factories } from './factories';
-import { createWslOffice, describeWslError, distroHomeUnc, fromLinuxPath, runInDistroAsync, listDistros, toLinuxPath, toWslUnc, mirroredNetworking, distroMirrored, parseWslPath, agentWslPlace, setWslFloorSource, probeInDistro, WSL_INSTALL, wslAgentTmpDir } from './wsl';
+import { createWslOffice, describeWslError, distroHomeAsync, distroHomeUnc, fromLinuxPath, runInDistroAsync, listDistros, toLinuxPath, toWslUnc, mirroredNetworking, distroMirrored, parseWslPath, agentWslPlace, setWslFloorSource, probeInDistro, checkBinInDistro, type BinCheck, WSL_INSTALL, wslAgentTmpDir } from './wsl';
 import { WslBridge } from './wslBridge';
 import { appImageRelaunch } from './appImageLauncher';
 import { McpServers } from './mcpServers';
@@ -5117,6 +5117,12 @@ ipcMain.handle('pty:write', (_evt, id: string, data: string) => {
   if (typeof id !== 'string' || typeof data !== 'string') return { ok: false, error: 'invalid args' };
   return ptyManager.write(id, data);
 });
+// Files dropped on a terminal, as that agent sees them (Linux paths inside
+// WSL): translated before the renderer escapes them for the shell.
+ipcMain.handle('pty:agentPaths', (_evt, id: unknown, paths: unknown) => {
+  if (typeof id !== 'string' || !Array.isArray(paths)) return [];
+  return ptyManager.agentPaths(id, paths);
+});
 ipcMain.handle('pty:resize', (_evt, id: string, cols: number, rows: number) => {
   if (typeof id !== 'string' || typeof cols !== 'number' || typeof rows !== 'number') return { ok: false, error: 'invalid args' };
   return ptyManager.resize(id, cols, rows);
@@ -8696,10 +8702,13 @@ async function processSpawnRequest(filePath: string, ctx: SpawnCtx = {}): Promis
   // On a WSL floor the worker runs inside the distro: look for the CLI there.
   const cwdWsl = process.platform === 'win32' ? parseWslPath(cwd) : null;
   if (cwdWsl) {
-    const there = bin.startsWith('/')
-      ? existsSync(toWslUnc(cwdWsl.distro, bin))
-      : !!(await probeInDistro(cwdWsl.distro, [bin]))[bin];
-    if (!there) return fail(`engine CLI "${bin}" is not installed inside WSL (${cwdWsl.distro})`);
+    // A probe WSL did not answer (busy under load, timed out) is not "not
+    // installed": checkBinInDistro retries once, then says it could not check.
+    const there: BinCheck = !bin.startsWith('/')
+      ? await checkBinInDistro(cwdWsl.distro, bin)
+      : existsSync(toWslUnc(cwdWsl.distro, bin)) ? { found: true } : { found: false };
+    if (!there.found && there.error) return fail(`could not check engine CLI "${bin}" inside WSL (${cwdWsl.distro}): ${there.error} — try again`);
+    if (!there.found) return fail(`engine CLI "${bin}" is not installed inside WSL (${cwdWsl.distro})`);
   } else if (!ptyManager.isCommandAvailable(bin)) return fail(`engine CLI "${bin}" is not installed`);
 
   const isolate = raw.isolate !== false; // default true
@@ -9255,6 +9264,8 @@ function bootstrapHiveServices(): void {
   freezes.time('boot: markLegacyTemps', () => markLegacyTemps()); // temps hired before the hiring was persisted
   freezes.time('boot: archiveOrphanedAgents', () => archiveOrphanedAgents()); // #57/#58: archive stale archived:false entries with no live PTY
   freezes.time('boot: hive.startRouter', () => hive.startRouter());
+  // A WSL floor's home, looked up without blocking before sync callers (hive.userHome) need it.
+  { const w = hive.wslRoot(); if (w) void distroHomeAsync(w.distro); }
   freezes.time('boot: startEphemeralWorkerWatcher', () => startEphemeralWorkerWatcher()); // poll HIVE_ROOT/spawn-requests → ephemeral workers
   // Phase 2: the loopback secret broker. Bind it BEFORE workers spawn so each spawn can
   // be granted a capability token + the broker URL in its env. Loopback-only, idempotent.

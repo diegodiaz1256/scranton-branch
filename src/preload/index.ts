@@ -760,6 +760,10 @@ const api = {
     ipcRenderer.invoke('pty:spawn', opts),
   writePty: (id: string, data: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('pty:write', id, data),
+  /** Dropped files' paths as the agent of terminal `id` sees them (Linux
+   *  paths for an agent inside WSL, unchanged otherwise). */
+  ptyAgentPaths: (id: string, paths: string[]): Promise<string[]> =>
+    ipcRenderer.invoke('pty:agentPaths', id, paths),
   resizePty: (id: string, cols: number, rows: number): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('pty:resize', id, cols, rows),
   redrawPty: (id: string): Promise<{ ok: boolean; error?: string }> =>
