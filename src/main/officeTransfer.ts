@@ -473,7 +473,7 @@ export async function importOfficeFile(file: string, opts: ImportOptions): Promi
     writeFileSync(join(imp, 'manifest.json'), `${JSON.stringify(m, null, 2)}\n`, 'utf8');
     if (m.cost) writeFileSync(join(imp, 'cost.json'), `${JSON.stringify(m.cost, null, 2)}\n`, 'utf8');
     for (const c of m.connectors ?? []) {
-      const missing = [...(c.envNames ?? []).filter((k) => !c.refs?.[k]), ...(c.headerNames ?? [])];
+      const missing = [...(c.envNames ?? []).filter((k) => !c.refs?.[k] && c.values?.[k] === undefined), ...(c.headerNames ?? [])];
       warnings.push(`connector ${c.id}: add it again in Settings → MCP${missing.length ? ` with ${missing.join(', ')}` : ''}`);
     }
     if (m.skills?.length) warnings.push(`skills to install again: ${m.skills.map((s) => s.name).join(', ')}`);

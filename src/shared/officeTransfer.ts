@@ -85,6 +85,8 @@ export interface OfficeConnector {
   headerNames?: string[];
   /** env name -> op:// reference. */
   refs?: Record<string, string>;
+  /** env values that are not secret (the plugin writes them). */
+  values?: Record<string, string>;
   agents?: string[];
   note?: string;
 }
@@ -393,7 +395,9 @@ export function validateManifest(raw: unknown): { ok: true; manifest: OfficeMani
     if (!id || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(id)) return [];
     const refs: Record<string, string> = {};
     if (isObj(c.refs)) for (const [k, v] of Object.entries(c.refs)) if (typeof v === 'string' && v.startsWith('op://')) refs[k] = v;
-    return [{ id, type: str(c.type, 20), command: str(c.command, 300), args: strs(c.args, 300), url: str(c.url, 500), envNames: strs(c.envNames), headerNames: strs(c.headerNames), refs, agents: strs(c.agents), note: str(c.note, 500) }];
+    const values: Record<string, string> = {};
+    if (isObj(c.values)) for (const [k, v] of Object.entries(c.values)) if (typeof v === 'string' && v.length <= 1000) values[k] = v;
+    return [{ id, type: str(c.type, 20), command: str(c.command, 300), args: strs(c.args, 300), url: str(c.url, 500), envNames: strs(c.envNames), headerNames: strs(c.headerNames), refs, values, agents: strs(c.agents), note: str(c.note, 500) }];
   });
   const skills = (Array.isArray(raw.skills) ? raw.skills : []).filter(isObj).flatMap((s) =>
     str(s.name, 100) ? [{ name: s.name as string, owner: str(s.owner, 100), source: str(s.source, 500), agents: strs(s.agents) }] : []);
