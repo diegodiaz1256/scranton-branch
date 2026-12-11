@@ -1273,6 +1273,14 @@ const api = {
   agentFileApply: (agentId: string, file: AgentFile, choices: { project: string; skills: boolean; skillFiles: boolean; memory: boolean; bundle: boolean }): Promise<{ ok: boolean; error?: string; notes?: string[]; places?: { project?: string; office?: string; home?: string }; config?: HarnessConfig }> =>
     ipcRenderer.invoke('agentFile:apply', agentId, file, choices),
 
+  // ─── Office files (shared/officeTransfer.ts) ─────────────────────────────
+  /** Export the open office to a .sboffice file (also read by the herdr plugin). */
+  officeFileExport: (): Promise<{ ok: boolean; fileName?: string; agents?: number; requiredSecrets?: string[]; warnings?: string[]; error?: string }> =>
+    ipcRenderer.invoke('officeFile:export'),
+  /** Pick a .sboffice file and a folder; it becomes a new office there (nothing starts). */
+  officeFileImport: (): Promise<{ ok: boolean; home?: string; agents?: number; source?: 'app' | 'plugin'; warnings?: string[]; error?: string }> =>
+    ipcRenderer.invoke('officeFile:import'),
+
   // ─── Config changes ──────────────────────────────────────────────────────
   /** Fired whenever a setting is saved, with the full updated config. */
   onConfigChanged: (cb: (config: HarnessConfig) => void): (() => void) => {

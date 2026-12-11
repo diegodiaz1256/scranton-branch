@@ -28,6 +28,7 @@ export const SETTINGS_INDEX: readonly SettingDef[] = [
   { id: 'freezes', section: 'General', label: 'settings.freezes.title', desc: 'settings.freezes.hint', keywords: 'freeze hang stall frozen slow log' },
   { id: 'officeRender', section: 'General', label: 'settings.officeRender.title', extra: ['settings.officeRender.fullDesc', 'settings.officeRender.stillDesc', 'settings.officeRender.cardsDesc'], keywords: 'performance render floor walking cards gpu battery' },
   { id: 'homeFolder', section: 'General', label: 'settings.general.homeFolder', keywords: 'folder directory path home data location move' },
+  { id: 'officeFile', section: 'General', label: 'settings.general.officeFile', keywords: 'export import backup transfer copy sboffice herdr plugin' },
   { id: 'keepAwake', section: 'General', label: 'settings.general.keepAwake', desc: 'settings.general.keepAwakeDesc', extra: ['settings.general.environment'], keywords: 'sleep awake power battery suspender dormir' },
   { id: 'simpleMode', section: 'General', label: 'settings.general.simpleMode', desc: 'settings.general.simpleModeDesc', keywords: 'simple mode plain language non-technical audience modo sencillo' },
   { id: 'language', section: 'General', label: 'settings.general.language', desc: 'settings.general.languageDesc', keywords: 'language idioma english spanish espanol locale' },

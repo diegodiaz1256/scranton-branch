@@ -17,6 +17,7 @@ import {
 import { PixelPanel } from './PixelPanel';
 import { PixelButton } from './PixelButton';
 import { UpdatesSection } from './UpdatesSection';
+import { OfficeFileSection } from './OfficeFileSection';
 import { SettingsHeroCard } from './SettingsHeroCard';
 import { SetupPanel } from './SetupPanel';
 import { Icon } from './Icon';
@@ -1113,6 +1114,10 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
                           <PixelButton variant="secondary" size="sm" onClick={pickNewHome}>{t('settings.change')}</PixelButton>
                         </div>
                       </div>
+
+                      <div style={{ height: 1, background: 'var(--cth-ink-300)' }} />
+
+                      <div data-setting-id="officeFile"><OfficeFileSection headStyle={sectionHead} /></div>
 
                       <div style={{ height: 1, background: 'var(--cth-ink-300)' }} />
 

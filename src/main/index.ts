@@ -95,7 +95,7 @@ import { applyMissionRequest, type MissionLike } from '../shared/missionRequests
 import { cleanCustomBundles } from '../shared/roleBundles';
 import { Factories } from './factories';
 import { WslReviveWatcher, wslBringUp, wslIsRunning } from './wslRevive';
-import { createWslOffice, describeWslError, distroHomeAsync, distroHomeUnc, fromLinuxPath, runInDistroAsync, listDistros, toLinuxPath, toWslUnc, mirroredNetworking, distroMirrored, parseWslPath, agentWslPlace, setWslFloorSource, probeInDistro, checkBinInDistro, type BinCheck, WSL_INSTALL, wslAgentTmpDir } from './wsl';
+import { createWslOffice, describeWslError, distroHomeAsync, distroHomeUnc, fromLinuxPath, runInDistroAsync, listDistros, toLinuxPath, toWslUnc, mirroredNetworking, distroMirrored, parseWslPath, agentWslPlace, setWslFloorSource, probeInDistro, checkBinInDistro, type BinCheck, WSL_INSTALL, wslAgentTmpDir, wslFloorDistro } from './wsl';
 import { WslBridge } from './wslBridge';
 import { appImageRelaunch } from './appImageLauncher';
 import { McpServers } from './mcpServers';
@@ -170,6 +170,7 @@ import { cleanMarketplaces, loadMarketplace, loadMarketplaces, marketplaceProble
 import { cleanSkillPolicy, planSkillRequest, skillReaches } from '../shared/skillRequests';
 import { EXPORT_PARTS, PLACEHOLDER, agentFileName, buildAgentFile, fillPlaceholders, planAgentImport, validateAgentFile, type AgentFile, type ExportParts, type ImportLocal } from '../shared/agentFile';
 import { readAgentFile, readSkillFiles, writeSkillFiles } from './agentFile';
+import { buildOfficeFile, importOfficeFile, officeFileName, writeOfficeFile } from './officeTransfer';
 import { loadHero } from './hero';
 import { loadModelCatalog } from './modelCatalog';
 import {
@@ -3942,6 +3943,41 @@ ipcMain.handle('agentFile:apply', async (_evt, agentId: unknown, rawFile: unknow
     return { ok: false, error: e instanceof Error ? e.message : String(e), notes };
   }
   return { ok: true, notes, places, config: readConfig() };
+});
+
+// ─── Office files (shared/officeTransfer.ts) ─────────────────────────────────
+// Export the open office to one .sboffice file (the herdr plugin reads it
+// too), or open such a file as a NEW office folder. Built and read here; the
+// renderer only picks. Import never touches the open office and starts
+// nothing: its workers arrive archived, with fresh sessions.
+ipcMain.handle('officeFile:export', async (evt) => {
+  const home = readConfig().harnessHome;
+  if (!home) return { ok: false, error: 'no office open' };
+  let built: ReturnType<typeof buildOfficeFile>;
+  try { built = buildOfficeFile({ home, config: readConfig() as unknown as Record<string, unknown>, version: app.getVersion() }); }
+  catch (e) { return { ok: false, error: e instanceof Error ? e.message : String(e) }; }
+  const win = BrowserWindow.fromWebContents(evt.sender) ?? mainWindow;
+  const opts = { title: 'Export office', defaultPath: join(app.getPath('documents'), officeFileName(basename(home))), filters: [{ name: 'Office file', extensions: ['sboffice'] }] };
+  const res = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts);
+  refocusAfterDialog(win);
+  if (res.canceled || !res.filePath) return { ok: false, error: 'cancelled' };
+  try { writeOfficeFile(res.filePath, built.bytes); } catch (e) { return { ok: false, error: e instanceof Error ? e.message : String(e) }; }
+  return { ok: true, fileName: basename(res.filePath), agents: built.manifest.agents.length, requiredSecrets: built.manifest.requiredSecrets ?? [], warnings: built.warnings };
+});
+ipcMain.handle('officeFile:import', async (evt) => {
+  const win = BrowserWindow.fromWebContents(evt.sender) ?? mainWindow;
+  const pick = { title: 'Import office', filters: [{ name: 'Office file', extensions: ['sboffice'] }], properties: ['openFile' as const] };
+  const file = win ? await dialog.showOpenDialog(win, pick) : await dialog.showOpenDialog(pick);
+  refocusAfterDialog(win);
+  if (file.canceled || !file.filePaths[0]) return { ok: false, error: 'cancelled' };
+  const where = { title: 'Folder for the imported office', properties: ['openDirectory' as const, 'createDirectory' as const] };
+  const dir = win ? await dialog.showOpenDialog(win, where) : await dialog.showOpenDialog(where);
+  refocusAfterDialog(win);
+  if (dir.canceled || !dir.filePaths[0]) return { ok: false, error: 'cancelled' };
+  try {
+    const r = await importOfficeFile(file.filePaths[0], { parentDir: dir.filePaths[0], distro: wslFloorDistro() });
+    return { ok: true, home: r.home, agents: r.manifest.agents.length, source: r.manifest.source.app, warnings: r.warnings };
+  } catch (e) { return { ok: false, error: e instanceof Error ? e.message : String(e) }; }
 });
 
 // IPC: "import hires…" file picker in the Add-Agent modal. Every selected file
