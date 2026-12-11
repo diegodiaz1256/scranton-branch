@@ -5,9 +5,11 @@
  * It mirrors what Claude Code's own sandbox gives an agent in this app:
  *   - the whole filesystem read-only, except the agent's writable set (the
  *     same list Claude gets in sandbox.filesystem.allowWrite: its hive folder,
- *     the hive, the project or worktree, extra dirs such as the palace), plus a
- *     private /tmp of its own; inside the hive, the other agents' folders stay
- *     read-only (what the app's path guard enforces for Claude);
+ *     the hive's shared folders (the whole hive for god), the project or
+ *     worktree, extra dirs such as the palace), plus a private /tmp of its
+ *     own; inside the hive, the other agents' folders stay read-only, the
+ *     ones hired later included (Claude gets a denyWrite per folder that
+ *     exists, hive.ts otherAgentDirs);
  *   - the user's keys (~/.ssh…) hidden, and the cloud CLIs' logins unless
  *     the human exposed them to this agent (shared/cloudCredentials.ts);
  *   - folders it may not read at all (another agent's confidential vault)

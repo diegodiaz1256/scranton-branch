@@ -449,6 +449,11 @@ export function sendOrder<T extends { name: string; mtimeMs: number }>(files: Re
 const PROXY_BIND_ATTEMPTS = 3;
 const PROXY_BIND_BACKOFF_MS = [250, 750];
 
+/** Hive folders every agent writes besides its own (HiveManager
+ *  sandboxWritableDirs): deliverables (research/, hire manifests in
+ *  research/hires/ included) and the human's lists. */
+const SHARED_HIVE_DIRS: readonly string[] = ['research', 'lists'];
+
 const MINE_IGNORE_LINES = ['settings.json', 'cursor.json', 'inbox/', 'outbox/', '.codex/'];
 
 /** Idempotently ensure `<agentDir>/.gitignore` excludes the non-memory files.
@@ -1127,7 +1132,7 @@ export class HiveManager {
     // committed on every change — a secret written there would be permanent.
     // log.jsonl gets the structured, non-sensitive fields; the dump stays local.
     // usage-alerts.json: which usage-window notices were sent (usageAlerts.ts).
-    const want = ['fleet.json', 'hooks.sock', 'cost-ledger.jsonl', 'crashes/', '.DS_Store', '.mcp.json', '.claude/launch.json', 'usage-alerts.json'];
+    const want = ['fleet.json', 'hooks.sock', 'cost-ledger.jsonl', 'crashes/', '.DS_Store', '.mcp.json', '**/.claude/launch.json', 'usage-alerts.json'];
     let lines: string[] = [];
     if (existsSync(gitignore)) { try { lines = readFileSync(gitignore, 'utf8').split('\n'); } catch { lines = []; } }
     const missing = want.filter((w) => !lines.includes(w));
@@ -1585,9 +1590,10 @@ export class HiveManager {
               preArgs.push('--dangerously-bypass-hook-trust');
               // Auto mode keeps codex's OS sandbox (`-a never -s workspace-write`,
               // agentProvider.ts). workspace-write only covers cwd, so the agent
-              // folder (inbox/.done, memory.md, outbox) and the shared hive root
-              // (research deliverables, the board for god) are added as extra
-              // writable roots. Harmless outside auto mode.
+              // folder (inbox/.done, memory.md, outbox) and the shared hive
+              // folders (research deliverables, lists; the whole root for god,
+              // its board) are added as extra writable roots
+              // (sandboxWritableDirs). Harmless outside auto mode.
               for (const d of this.sandboxWritableDirs(meta, dir, root, opts.extraWritableDirs)) preArgs.push('--add-dir', d);
             }
             else if (desc.shim === 'pi') {
@@ -1766,9 +1772,9 @@ export class HiveManager {
       const requireSandbox = await this.sandboxAvailable();
       const creds = this.credentialHomePaths(opts.lockdown ? [] : opts.exposeCredentials);
       // Placeholders are bubblewrap's (Linux, a WSL floor): only where it runs.
-      if (requireSandbox && !opts.lockdown && !unsandboxed) this.guardSharedDirs(root, opts.extraWritableDirs);
+      if (requireSandbox && !opts.lockdown && !unsandboxed) this.guardSharedDirs(root, [...SHARED_HIVE_DIRS.map((d) => this.sharedHiveDir(root, d)).filter((d): d is string => !!d), ...(opts.extraWritableDirs ?? [])]);
       const settings = this.hookSettings(shim, opts.theme, opts.lockdown ? custodianWriteRoots(dir, opts.vaults ?? []) : this.sandboxWritableDirs(meta, dir, root, opts.extraWritableDirs), requireSandbox || !!opts.lockdown, opts.brokerUrl, [...(opts.denyDirs ?? []), ...this.keyHomeDirs(), ...creds.dirs], !!opts.lockdown,
-        { now: this.controlPathsNow(root, meta.cwd, [settingsPath]), patterns: this.controlPaths(root, meta.cwd) }, creds.files) as { sandbox?: unknown };
+        { now: this.controlPathsNow(root, meta.cwd, [settingsPath]), patterns: this.controlPaths(root, meta.cwd) }, creds.files, this.otherAgentDirs(root, dir, meta.cwd)) as { sandbox?: unknown };
       // Run without sandbox: off, said outright (a project's settings cannot
       // turn it back on for it either). Its permission rules stay.
       if (unsandboxed) settings.sandbox = { enabled: false };
@@ -2131,19 +2137,93 @@ export class HiveManager {
    *  bundle is NOT here: see the --mcp-config note in ensureAgent.) */
   /**
    * Directories a sandboxed agent may write BESIDES its cwd: its own agent
-   * folder (hive housekeeping) and the hive root (research deliverables; the
-   * board and tasks.json for god; outbox delivery is done by main, not the agent).
-   * This is what lets auto mode keep the OS sandbox on — the old full-bypass
-   * posture existed only because these paths sit outside the project cwd.
+   * folder (hive housekeeping, its outbox; delivery is done by main, not the
+   * agent), the hive's shared folders (SHARED_HIVE_DIRS: research
+   * deliverables, the human's lists) and the extra dirs (the palace, its own
+   * vault). This is what lets auto mode keep the OS sandbox on — the old
+   * full-bypass posture existed only because these paths sit outside the
+   * project cwd.
+   *
+   * NOT the hive root: from there a shell could write into any other agent's
+   * folder (its .claude/skills, memory.md, identity.md), which that agent then
+   * loads and runs with its own rights. An allowlist, so the folder of an
+   * agent hired after this one started is out of reach too.
+   *
+   * The orchestrator keeps the root: it is the scribe of board.md and
+   * tasks.json (files at the root, where its Bash edits need the folder), and
+   * its queues spawn-requests/ and archive-requests/ sit there. The other
+   * agents' folders are denied to it one by one (otherAgentDirs), which only
+   * covers the ones that exist when it starts (Claude Code only: Codex has no
+   * denyWrite, so a Codex orchestrator still writes every agent's folder).
+   * Known limits, on purpose: it can still swap research/ or lists/ for a
+   * link between two of a worker's spawns or Bash calls (checked at spawn
+   * only, sharedHiveDir), and an agent hired after it started is writable
+   * to it (its .claude/skills, memory.md) until it restarts.
+   *
+   * The shared folders are created here: the sandbox cannot let an agent
+   * create one in a root it may not write. Each gets the inert .mcp.json the
+   * root has (ensureHive says why: without it every agent's bubblewrap races
+   * on a placeholder there); the hive's .gitignore already covers it.
    */
   private sandboxWritableDirs(meta: AgentMeta, dir: string, root: string, extra?: string[]): string[] {
-    const out = [dir, root, ...(extra ?? [])].filter((d) => typeof d === 'string' && d.length > 0);
+    const shared = meta.isGod ? [root] : SHARED_HIVE_DIRS.map((d) => this.sharedHiveDir(root, d)).filter((d): d is string => !!d);
+    const out = [dir, ...shared, ...(extra ?? [])].filter((d) => typeof d === 'string' && d.length > 0);
     return Array.from(new Set(out));
+  }
+
+  /**
+   * <root>/<name> as a real folder of the hive, made if missing, or null.
+   * Whoever may write the hive root (the orchestrator, an agent started in
+   * the office) could swap it for a link (`ln -s ~ lists`): every worker's
+   * sandbox would then bind and write where it points. A link or junction is
+   * removed without following it and the folder made again; anything else
+   * that is not a folder inside the root is left out of the writable set.
+   * Its .mcp.json likewise: written only as a plain file of our own.
+   */
+  private sharedHiveDir(root: string, name: string): string | null {
+    const d = join(root, name);
+    const dropLink = (p: string): void => {
+      try { if (lstatSync(p).isSymbolicLink()) { try { unlinkSync(p); } catch { rmSync(p, { force: true }); } } } catch { /* missing */ }
+    };
+    try {
+      dropLink(d);
+      mkdirSync(d, { recursive: true });
+      if (!lstatSync(d).isDirectory()) return null;
+      const fold = (p: string): string => process.platform === 'win32' ? p.toLowerCase() : p;
+      if (fold(realpathSync(d)) !== fold(join(realpathSync(root), name))) return null;
+      const mcpJson = join(d, '.mcp.json');
+      dropLink(mcpJson);
+      let size = -1;
+      try { const s = lstatSync(mcpJson); size = s.isFile() ? s.size : 1; } catch { /* missing */ }
+      if (size === 0 || size === -1) { try { writeFileSync(mcpJson, '{ "mcpServers": {} }\n', { encoding: 'utf8', flag: 'w' }); } catch { /* next spawn */ } }
+      return d;
+    } catch { return null; }
+  }
+
+  /**
+   * The other agents' folders that exist now: read-only to this agent's
+   * sandboxed shell (denyWrite) and refused to its Edit/Write tools. Needed
+   * where its writable set still holds the hive root: the orchestrator's, and
+   * any agent whose cwd is the office or the hive (Claude Code's sandbox
+   * always lets the cwd be written). Existing folders only: a missing path in
+   * denyWrite makes the sandbox put a placeholder there. An agent hired later
+   * is not in the list of one already running (an allowlist covers it for
+   * everyone else, sandboxWritableDirs). A folder that holds this agent's cwd
+   * (a worker started in an agent's folder) is its workplace and stays open.
+   */
+  private otherAgentDirs(root: string, dir: string, cwd?: string): string[] {
+    let ids: string[] = [];
+    try { ids = readdirSync(join(root, 'agents'), { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch { /* none yet */ }
+    const key = (p: string): string => { const r = resolve(p); return process.platform === 'win32' ? r.toLowerCase() : r; };
+    const holds = (folder: string, p: string): boolean => { const a = key(p); const b = key(folder); return a === b || a.startsWith(b.endsWith(sep) ? b : b + sep); };
+    return ids.map((id) => join(root, 'agents', id)).filter((d) => key(d) !== key(dir) && !(cwd && holds(d, cwd)));
   }
 
   /** Real files where Claude Code's sandbox would otherwise put placeholders
    *  (sandboxGuardedFiles.ts), in the office's own folders that agents share:
-   *  the hive root and the extra writable folders (the palace).
+   *  the hive root, its shared folders (research/, lists/: checked by
+   *  sharedHiveDir first, so a link there is never written through) and the
+   *  extra writable folders (the palace).
    *
    *  Known limits, on purpose:
    *  - Nothing is written into a project checkout, an agent's worktree
@@ -2273,13 +2353,18 @@ export class HiveManager {
     return p;
   }
 
-  private hookSettings(shim: string, theme?: 'light' | 'dark', writableDirs: string[] = [], requireSandbox = false, brokerUrl?: string, denyDirs: string[] = [], onlyBroker = false, controls: { now: string[]; patterns: string[] } = { now: [], patterns: [] }, denyFiles: string[] = []): unknown {
+  private hookSettings(shim: string, theme?: 'light' | 'dark', writableDirs: string[] = [], requireSandbox = false, brokerUrl?: string, denyDirs: string[] = [], onlyBroker = false, controls: { now: string[]; patterns: string[] } = { now: [], patterns: [] }, denyFiles: string[] = [], otherAgents: string[] = []): unknown {
     // The office's controls (controlPaths): read-only for the sandboxed shell
     // (real paths: denyWrite takes no `*`), and Edit/Write refused by rule
     // (patterns, so an agent hired later is covered; the rule also follows a
     // symlink to them). Verified on claude 2.1.310 in bypass mode.
     const slash = (p: string) => this.forAgent(p).replace(/\\/g, '/');
     const controlDeny = this.winAgents() ? [] : controls.patterns.map((p) => `Edit(/${slash(p)}${/[\\/](?:bin|\.gemini-hive|extensions|plugins?|tools?|skills|prompts|rules|packages)$/.test(p) ? '/**' : ''})`);
+    // The other agents' folders (otherAgentDirs): the same two layers, so
+    // nothing this agent writes lands in another's .claude/skills, memory.md
+    // or identity.md for that agent to load with its own rights.
+    const agentsDeny = this.winAgents() ? [] : otherAgents.map((d) => `Edit(/${slash(d)}/**)`);
+    const denyWrite = [...controls.now, ...otherAgents];
     // The sandbox gives Bash its own network: the app's loopback broker is
     // reachable only through the sandbox proxy, and only where allowed. The
     // hive's commands (sb-api, sb-run, sb-browse) go through that proxy
@@ -2343,7 +2428,7 @@ export class HiveManager {
               allowUnsandboxedCommands: false,
               filesystem: {
                 allowWrite: writableDirs,
-                ...(controls.now.length ? { denyWrite: controls.now } : {}),
+                ...(denyWrite.length ? { denyWrite } : {}),
                 ...(denyDirs.length || denyFiles.length ? { denyRead: [...denyDirs, ...denyFiles] } : {})
               },
               ...(onlyBroker
@@ -2353,8 +2438,8 @@ export class HiveManager {
             permissions: {
               additionalDirectories: writableDirs,
               // Single files (~/.netrc, ~/.npmrc…) by their own path.
-              ...(denyDirs.length || denyFiles.length || controlDeny.length
-                ? { deny: [...denyDirs.flatMap((d) => ['Read', 'Edit'].map((t) => `${t}(/${d.replace(/\\/g, '/')}/**)`)), ...denyFiles.flatMap((f) => ['Read', 'Edit'].map((t) => `${t}(/${f.replace(/\\/g, '/')})`)), ...controlDeny] }
+              ...(denyDirs.length || denyFiles.length || controlDeny.length || agentsDeny.length
+                ? { deny: [...denyDirs.flatMap((d) => ['Read', 'Edit'].map((t) => `${t}(/${d.replace(/\\/g, '/')}/**)`)), ...denyFiles.flatMap((f) => ['Read', 'Edit'].map((t) => `${t}(/${f.replace(/\\/g, '/')})`)), ...controlDeny, ...agentsDeny] }
                 : {})
             }
           }
@@ -4127,8 +4212,9 @@ export class HiveManager {
    * The bubblewrap argv for a pi or agy agent (shared/bwrapSandbox.ts), or
    * null when bubblewrap cannot run here (native Windows, or not installed: the
    * Setup row says so and the agent's card shows it is not sandboxed).
-   * Writable: the same folders Claude Code's sandbox gets (its hive folder, the
-   * hive, extra dirs), the project or worktree it works in, the hook socket's
+   * Writable: the same folders Claude Code's sandbox gets (its hive folder,
+   * the hive's shared folders or for god the hive, extra dirs:
+   * sandboxWritableDirs), the project or worktree it works in, the hook socket's
    * folder and the CLI's own state (cliStateMounts: pi's login, agy's
    * conversations and login).
    */
@@ -4142,7 +4228,13 @@ export class HiveManager {
     // (and --unshare-net does not stop a socket on disk), so it is covered
     // unless the human allowed Docker; always for a custodian.
     const dockerHide = opts.docker && !opts.lockdown ? [] : await this.dockerSockets();
-    const sockDir = sock && !/^tcp:/.test(sock) && !/^\\\\/.test(sock) ? [dirname(sock)] : [];
+    // Its folder writable, so the app can make the socket again after a
+    // restart and a running agent still finds it. Not when that folder is the
+    // hive root (native Linux's usual <hive>/hooks.sock): that would open every
+    // other agent's folder (sandboxWritableDirs). There, the read-only view of
+    // the root is enough: connect() on a socket needs no writable mount (as
+    // with the Docker socket below), and a new socket shows through it.
+    const sockDir = sock && !/^tcp:/.test(sock) && !/^\\\\/.test(sock) && resolve(dirname(sock)) !== resolve(root) ? [dirname(sock)] : [];
     const lin = (p: string): string => this.forAgent(p).replace(/\\/g, '/');
     const userHome = lin(this.userHome());
     const state = cliStateMounts(cli, userHome);
