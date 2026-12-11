@@ -8,8 +8,9 @@
  * every call through unchecked: an agent's Write/Edit reached anywhere on the
  * disk while "the hive had a problem".
  *
- * Now a hive agent's hook tries again for a few seconds and, still without an
- * answer, decides from the folders it was given at spawn (HIVE_GUARD):
+ * Now a hive agent's hook tries again (for a tool call, up to 20-25 seconds
+ * from its start, or 4 for Grok: always before the CLI's own hook timeout
+ * kills it) and, still without an answer, decides from the folders it was given at spawn (HIVE_GUARD):
  * - a file write inside its folders goes ahead; outside them, or to one of the
  *   office's control files, it is refused;
  * - a shell command goes ahead where an OS sandbox contains it (Claude Code's
@@ -20,33 +21,66 @@
  * Plain ES5 source, pasted into each shim (CommonJS and ESM alike); every
  * function takes what it needs, so it runs anywhere a hook does.
  */
+/** Largest JSON payload (bytes, newline excluded) the hook server reads in one frame. */
+export const HOOK_MAX_FRAME_BYTES = 256 * 1024;
+
 export const HOOK_OFFLINE_JS = String.raw`
 var HIVE_GUARD = (function () { try { return JSON.parse(process.env.HIVE_GUARD || 'null'); } catch (e) { return null; } })();
-// Ask the office: one payload, its raw answer, or null when none came. A
-// refused or missing socket is tried again (the app may be restarting its
-// hook server) up to tries times; the whole wait is capped at waitMs.
+var OFFICE_MAX_FRAME_BYTES = ${HOOK_MAX_FRAME_BYTES};
+// What is left of ms counted from the hook process's start (node startup and
+// reading stdin included), never under half a second. A one-shot hook whose
+// CLI kills it at a fixed timeout must decide (and refuse) before that: a
+// killed hook is read as "go ahead". Not for long-lived CLIs (pi, OpenCode).
+function officeBudget(ms) {
+  var up = 0;
+  try { up = process.uptime() * 1000; } catch (e) {}
+  return Math.max(500, ms - up);
+}
+// Ask the office: one payload, its raw answer, or null when none came. Any
+// attempt without an answer is tried again, up to tries times, with a growing
+// pause (0.5s, 1s, 2s, then 4s); the whole wait is capped at waitMs. That
+// covers a refused or missing socket (the app restarting its hook server) and
+// a connection that closed or failed with nothing said: in WSL the agent
+// always reaches the local bridge at once, and it is the bridge's own link to
+// the app (a busy Windows pipe, a bridge restarting) that gave no answer.
 function officeAsk(connect, sock, payload, waitMs, tries, cb) {
-  var done = false, attempt = 0, timer = null, c = null;
+  var done = false, attempt = 0, timer = null, c = null, t0 = Date.now();
+  // A payload that cannot be serialized is contained where it is written
+  // (the connect callback's try), as before: line stays null here.
+  var line = null;
+  try { line = JSON.stringify(payload) + '\n'; } catch (e) {}
+  // A frame over the hook server's cap is always refused (hooks.ts): asking
+  // again would only resend it, so it gets no answer at once.
+  if (line !== null && (typeof Buffer !== 'undefined' ? Buffer.byteLength(line, 'utf8') : line.length) - 1 > OFFICE_MAX_FRAME_BYTES) return cb(null);
   // Never leaves a connection open: a long-lived CLI (pi, OpenCode) asks on
   // every tool call.
   function finish(v) { if (done) return; done = true; if (timer && typeof clearTimeout === 'function') clearTimeout(timer); try { if (c) c.destroy(); } catch (e) {} cb(v); }
   timer = setTimeout(function () { finish(null); }, waitMs);
-  function retry() { if (attempt < tries) setTimeout(go, 1000); else finish(null); }
+  function retry() {
+    if (done) return;
+    try { if (c) c.destroy(); } catch (e) {}
+    c = null;
+    var pause = Math.min(4000, 500 * Math.pow(2, attempt - 1));
+    if (attempt < tries && Date.now() - t0 + pause < waitMs) setTimeout(go, pause); else finish(null);
+  }
   function go() {
     if (done) return;
     if (!sock) return finish(null);
     attempt++;
-    var resp = '', connected = false;
+    // over: this attempt has ended (an 'error' can follow an 'end'); it must
+    // not schedule a second retry.
+    var resp = '', over = false, me = null;
+    function next() { if (over || c !== me) return; over = true; retry(); }
     try {
       var s = String(sock);
-      c = connect(s.indexOf('tcp://') === 0 ? { host: '127.0.0.1', port: Number(s.slice(s.lastIndexOf(':') + 1)) } : s, function () { connected = true; try { c.write(JSON.stringify(payload) + '\n'); } catch (e) {} });
-    } catch (e) { return retry(); }
-    try { c.setEncoding('utf8'); } catch (e) {}
-    c.on('data', function (d) { resp += d; });
+      me = c = connect(s.indexOf('tcp://') === 0 ? { host: '127.0.0.1', port: Number(s.slice(s.lastIndexOf(':') + 1)) } : s, function () { try { me.write(line !== null ? line : JSON.stringify(payload) + '\n'); } catch (e) {} });
+    } catch (e) { me = c = null; return retry(); }
+    try { me.setEncoding('utf8'); } catch (e) {}
+    me.on('data', function (d) { resp += d; });
     // The office always answers with a JSON body: nothing at all (a relay
-    // whose far end is down) is no answer.
-    c.on('end', function () { if (resp.trim()) finish(resp); else if (!connected) retry(); else finish(null); });
-    c.on('error', function () { if (!connected) retry(); else finish(null); });
+    // whose far end is down or busy) is no answer, and is asked again.
+    me.on('end', function () { if (over || c !== me) return; if (resp.trim()) { over = true; finish(resp); } else next(); });
+    me.on('error', next);
   }
   go();
 }

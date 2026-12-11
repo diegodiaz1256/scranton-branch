@@ -63,3 +63,26 @@ export function supersededArchived(agents: Record<string, NamesakeAgent>): Recor
   }
   return out;
 }
+
+/**
+ * Where mail to archived `id` should go. The `supersededBy` chain is followed
+ * first (it was recorded when the heir was known, and survives the heir being
+ * renamed), then a single live namesake. `live` is the agent to deliver to, if
+ * any; `replacedBy` is the last agent the chain names even when none of it is
+ * live now, so a notice can still say who took over.
+ */
+export function successorOf(
+  agents: Record<string, NamesakeAgent>,
+  id: string
+): { live?: string; replacedBy?: string } {
+  let replacedBy: string | undefined;
+  const seen = new Set([id]);
+  for (let cur = agents[id]?.supersededBy; cur && !seen.has(cur); cur = agents[cur]?.supersededBy) {
+    seen.add(cur);
+    replacedBy = cur;
+    if (isLive(agents[cur])) return { live: cur, replacedBy };
+  }
+  const live = liveNamesakes(agents, id);
+  if (live.length === 1) return { live: live[0], replacedBy: replacedBy ?? live[0] };
+  return replacedBy ? { replacedBy } : {};
+}

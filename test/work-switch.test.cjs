@@ -108,6 +108,7 @@ function harness(over = {}) {
     taskHistory: () => ['2026-10-25T10:00:00Z: status todo → doing'],
     terminalTail: () => 'edited src/login.ts',
     recentlyFiled: () => ['/home/u/agents/dev/inbox/.done/order-B.json'],
+    ...(over.pendingInbox ? { pendingInbox: over.pendingInbox } : {}),
     enqueue: (id, text) => queue.push({ id, text }),
     withdraw: (id, text) => withdrawn.push({ id, text }),
     holdNudges: (id, on) => holds.push(on),
@@ -337,6 +338,37 @@ test('the fallback note says where it came from', () => {
   assert.match(text, /^# Handoff: Task A/);
   assert.match(text, /Written by the app/);
   assert.match(text, /Moved to task `B`/);
+});
+
+// Field bug: a handoff note said "inbox empty" while files were still in
+// inbox/ (Glob/Grep do not list it). The resume names what the app found.
+test('the resume names the inbox files the app found, over the note', () => {
+  const h = harness({ pendingInbox: () => ['2026-12-10T10-00-01-000Z-0000-aa.json', '2026-12-10T10-00-02-000Z-0000-bb.json'] });
+  h.c.noteSessionStart('dev', h.now);
+  h.advance(2 * 3_600_000);
+  h.c.onSwitches(SWITCH);
+  assert.match(h.queue[0].text, /Leave the inbox out of the note/);
+  h.files.set('H:/agents/dev/handoff.md', { text: '# note: inbox empty', m: h.now });
+  h.advance(1000);
+  h.c.tick();
+  const resume = h.queue[h.queue.length - 1].text;
+  assert.match(resume, /found 2 unread message\(s\) in your inbox, oldest first: 2026-12-10T10-00-01-000Z-0000-aa\.json, 2026-12-10T10-00-02-000Z-0000-bb\.json/);
+  assert.match(resume, /Trust this over anything the note says about the inbox/);
+});
+
+test('an empty inbox is said to be empty; an unreadable one is not described', () => {
+  const empty = harness({ pendingInbox: () => [] });
+  const unknown = harness({ pendingInbox: () => null });
+  for (const h of [empty, unknown]) {
+    h.c.noteSessionStart('dev', h.now);
+    h.advance(2 * 3_600_000);
+    h.c.onSwitches(SWITCH);
+    h.files.set('H:/agents/dev/handoff.md', { text: '# note', m: h.now });
+    h.advance(1000);
+    h.c.tick();
+  }
+  assert.match(empty.queue[empty.queue.length - 1].text, /found your inbox empty/);
+  assert.doesNotMatch(unknown.queue[unknown.queue.length - 1].text, /the app found/);
 });
 
 // ── defaults: on for new installs, existing configs keep their settings ─────

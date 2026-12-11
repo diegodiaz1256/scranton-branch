@@ -46,8 +46,17 @@ window.HireSpec = (function () {
     cap(raw.name, 40, 'name', true);
     cap(raw.description, 200, 'description');
     cap(raw.goal, 4000, 'goal');
-    cap(raw.character, 24, 'character');
-    cap(raw.accent, 24, 'accent');
+    // character/accent are cosmetic: an unknown value is dropped with a
+    // warning in the app (src/shared/hire.ts), never a rejection.
+    const warnings = [];
+    const cosmetic = (v, field, allowed) => {
+      if (v === undefined || v === null) return;
+      const t = str(v) ? v.trim().toLowerCase() : '';
+      if (str(v) && !t) return;
+      if (!allowed.includes(t)) warnings.push('"' + field + '" is not one of ' + allowed.join(', ') + '; ignored');
+    };
+    cosmetic(raw.character, 'character', CAST);
+    cosmetic(raw.accent, 'accent', ACCENTS);
     cap(raw.model, 80, 'model');
     if (str(raw.model) && raw.model.trim() && !MODEL_RE.test(raw.model.trim())) {
       errors.push('"model" contains disallowed characters (it goes onto the spawn command line; letters, digits, spaces and . _ - ( ) [ ] / : @ + only)');
@@ -138,7 +147,7 @@ window.HireSpec = (function () {
       else if (sid && !/^[A-Za-z0-9_-]{1,128}$/.test(sid)) errors.push('"sessionId" must be a session id (letters, digits, - and _ only)');
     }
     if (str(raw.homepage) && raw.homepage.trim() && !raw.homepage.trim().startsWith('https://')) errors.push('"homepage" must be https');
-    return { ok: errors.length === 0, errors };
+    return { ok: errors.length === 0, errors, warnings };
   }
 
   return { SPEC, PROVIDERS, PROVIDER_LABEL, FLAG_RE, CAST, ACCENTS, normalizeProvider, validate };

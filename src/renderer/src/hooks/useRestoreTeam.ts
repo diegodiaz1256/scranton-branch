@@ -2,6 +2,7 @@ import { useEffect, useSyncExternalStore } from 'react';
 import { useStore, type Agent } from '@/store/store';
 import { buildSpawnCommand, inferAgentProvider, tokenizeCommand, type HarnessConfig } from '@/store/config';
 import { roleForHiveSpawn } from '@shared/agentRole';
+import { stagePendingSpawn } from '@/store/pendingSpawns';
 
 /** "Restore team" — respawn every worker from the previous session.
  *
@@ -57,7 +58,7 @@ export interface RestoreTeamState {
   restoreTeam: () => Promise<void>;
 }
 
-export type RespawnResult = { ok: true; agent: Agent } | { ok: false; error: string; alreadyLive?: boolean; finishedTemp?: boolean };
+export type RespawnResult = { ok: true; agent: Agent } | { ok: false; error: string; alreadyLive?: boolean; finishedTemp?: boolean; pending?: boolean };
 
 /** Respawn ONE agent from its saved recipe — original id, cwd, model and command,
  *  resuming its prior CLI session — and hand back the card to add. Shared by the
@@ -121,10 +122,11 @@ export async function respawnAgent(a: Agent, config?: HarnessConfig | null, reop
     // memory.md and inbox reattach by id. No-op without a recorded session.
     resume: true,
     reopen,
-    hive: { id: a.id, name: a.name, provider, cwd, role: roleForHiveSpawn(a) }
+    hive: { id: a.id, name: a.name, provider, cwd, role: roleForHiveSpawn(a) },
+    adoptLate: true
   });
-  if (res.ok) {
-    return { ok: true, agent: {
+  if (res.ok || res.pending) {
+    const agent: Agent = {
         ...a,
         provider,
         ptyId,
@@ -143,7 +145,12 @@ export async function respawnAgent(a: Agent, config?: HarnessConfig | null, reop
         carrying: undefined,
         currentStation: 'desk',
         recentTextTs: Date.now()
-    } };
+    };
+    if (res.ok) return { ok: true, agent };
+    // Still starting after main's watchdog: main cards it (this one, kept
+    // here) when it is up; addAgent then takes it off the restorable list.
+    stagePendingSpawn(agent);
+    return { ok: false, error: 'still starting', pending: true };
   }
   // A live PTY with this id is already running (e.g. respawned at boot or
   // by another path) — the agent isn't actually missing.
@@ -183,6 +190,7 @@ export function useRestoreTeam(config?: HarnessConfig | null): RestoreTeamState 
     let restored = 0;
     let alreadyLive = 0;
     let finished = 0;
+    let stillStarting = 0;
     const failures: string[] = [];
     try {
       // Restore every agent CONCURRENTLY. Each spawn is keyed by its own ptyId and
@@ -209,6 +217,9 @@ export function useRestoreTeam(config?: HarnessConfig | null): RestoreTeamState 
           // rather than reporting a phantom failure.
           alreadyLive++;
           useStore.getState().removeRestorableAgent(a.id);
+        } else if (r.pending) {
+          // Still starting: it lands on the floor by itself when it is up.
+          stillStarting++;
         } else if (r.finishedTemp) {
           // A temp whose job was done: archived, not missing.
           finished++;
@@ -233,6 +244,7 @@ export function useRestoreTeam(config?: HarnessConfig | null): RestoreTeamState 
       const parts: string[] = [];
       if (restored) parts.push(`restored ${restored}`);
       if (alreadyLive) parts.push(`${alreadyLive} already live`);
+      if (stillStarting) parts.push(`${stillStarting} still starting`);
       if (finished) parts.push(`${finished} finished temp${finished === 1 ? '' : 's'} archived`);
       if (failures.length) parts.push(`${failures.length} failed — ${failures.join('; ')}`);
       note = parts.length ? parts.join(' · ') : 'nothing to restore';

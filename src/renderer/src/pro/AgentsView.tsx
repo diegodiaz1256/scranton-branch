@@ -111,6 +111,8 @@ function ArchivedAgents({ config }: { config: HarnessConfig }) {
     setBusy(null);
     if (r.ok) useStore.getState().addAgent(r.agent); // addAgent also drops it from the archive
     else if (r.alreadyLive) useStore.getState().removeArchivedAgent(a.id);
+    // Still starting: main puts it on the floor (and out of this list) when it is up.
+    else if (r.pending) return;
     else setErrors((e) => ({ ...e, [a.id]: r.error }));
   };
 
