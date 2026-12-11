@@ -64,10 +64,15 @@ test('a pi custodian: netgate around bubblewrap with no network, own folder and 
   assert.ok(bwrap.includes('--unshare-net'), 'no network of its own');
   const binds = pairs(bwrap, '--bind-try');
   assert.deepEqual(binds.slice(0, 2), [lin(dir), lin(vault)], 'its folder and its vault');
-  // Plus, on Linux itself, the folder of the app's hook socket (a Unix socket there).
-  assert.deepEqual(binds.slice(2), process.platform === 'win32' ? [] : [lin(path.dirname(hive.sockPath()))], 'nothing else');
+  // On Linux the hook socket is a Unix socket. When it sits in the hive root its
+  // folder is NOT bound writable (that would open every agent's folder):
+  // connect() works through the read-only view. Only a socket outside the hive
+  // (/run/user, /tmp) gets its own folder bound.
+  const sockDir = path.dirname(hive.sockPath());
+  const inHive = path.resolve(sockDir) === path.resolve(home, 'hive');
+  assert.deepEqual(binds.slice(2), process.platform === 'win32' || inHive ? [] : [lin(sockDir)], 'nothing else');
   assert.ok(pairs(bwrap, '--tmpfs').includes(lin(deny[0])), 'another vault hidden');
-  assert.equal(pairs(bwrap, '--bind').length, 0, 'no write into the user\'s pi login');
+  assert.ok(!binds.some((b) => b.endsWith('/.pi/agent/auth.json')) && pairs(bwrap, '--bind').length === 0, 'no write into the user\'s pi login');
   assert.equal(inj.wrap[inner + 1], gateDir);
 
   assert.equal(inj.env.HIVE_GUARD_STRICT, '1');

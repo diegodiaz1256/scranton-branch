@@ -33,7 +33,7 @@ test('codex auto mode is workspace-write with approvals off, never the full bypa
   assert.ok(!flag.includes('dangerously'));
 });
 
-test('a Claude agent gets a native sandbox that still allows its agent dir and the hive root', async () => {
+test('a Claude agent gets a native sandbox that still allows its agent dir and the hive\'s shared folders', async () => {
   const home = tmpHome();
   const hive = new HiveManager(() => home);
   const palace = path.join(home, 'palace');
@@ -49,7 +49,9 @@ test('a Claude agent gets a native sandbox that still allows its agent dir and t
   // Windows: off (Claude Code's own Windows sandbox needs an elevated install).
   assert.equal(settings.sandbox.enabled, process.platform !== 'win32');
   assert.notEqual(settings.sandbox.failIfUnavailable, true, 'a machine without a sandbox must still spawn');
-  assert.deepEqual(settings.sandbox.filesystem.allowWrite, [agentDir, hiveRoot, palace]);
+  // Not the hive root itself: other agents' folders are in it
+  // (agent-dir-isolation.test.cjs).
+  assert.deepEqual(settings.sandbox.filesystem.allowWrite, [agentDir, path.join(hiveRoot, 'research'), path.join(hiveRoot, 'lists'), palace]);
   // Both layers, or the agent deadlocks: Edit/Write allowed but `mv … .done/` denied.
   assert.deepEqual(settings.permissions.additionalDirectories, settings.sandbox.filesystem.allowWrite);
   // No bypass of the sandbox anywhere in the injected args.

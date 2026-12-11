@@ -168,7 +168,10 @@ test('research/ and lists/ are swept of files a CLI loads as instructions', asyn
   const moved = await hive.sweepContext();
   assert.equal(moved.length, 5);
   assert.deepEqual(fs.readdirSync(x).sort(), ['.claude.quarantined', 'CLAUDE.md.quarantined', 'agents.md.quarantined', 'report.md'].sort());
-  assert.deepEqual(fs.readdirSync(path.join(root, 'lists')).sort(), ['.gemini.quarantined', 'GEMINI.md.quarantined'].sort());
+  // The office's own placeholders at the top (hive.ts sharedHiveDir and
+  // guardSharedDirs: .mcp.json, .claude/launch.json) are not swept.
+  const office = new Set(['.mcp.json', '.claude']);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'lists')).filter((n) => !office.has(n)).sort(), ['.gemini.quarantined', 'GEMINI.md.quarantined'].sort());
   assert.ok(hive.logTail(200).some((e) => e.kind === 'context-swept'));
 });
 

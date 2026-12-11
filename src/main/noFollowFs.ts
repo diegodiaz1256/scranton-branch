@@ -10,9 +10,8 @@
  * files into a folder the agent reads. Everything here acts on the name, never
  * through it.
  *
- * removeNoFollow, ownFolder and writeOwnFile have the same names and meaning
- * as in sandboxGuardedFiles.ts (fix/sandbox-placeholder-race): when both land,
- * one of them can re-export the other.
+ * removeNoFollow, ownFolder and writeOwnFile are the only implementation:
+ * sandboxGuardedFiles.ts re-exports them.
  *
  * Checks and the operation that follows are two calls, so an agent racing the
  * main process can still swap a folder in between (Node has no openat or
@@ -59,8 +58,7 @@ export function ownFolder(p: string): void {
 /** Write a file of the office's own: whatever was at `p` (a symlink or a hard
  *  link to someone's file included) is replaced, never written through.
  *
- *  Same contract as writeOwnFile in sandboxGuardedFiles.ts (PR #300), done
- *  atomically: the content goes to a new temp file in the same folder
+ *  Done atomically: the content goes to a new temp file in the same folder
  *  (created exclusively, never through a link), then a rename puts it at `p`.
  *  A rename replaces a link without following it, and `p` is never missing
  *  in between (a crash leaves the old file, not none). A folder at `p` is

@@ -55,7 +55,7 @@ test('bubblewrap: folders under a tmpfs, files under /dev/null, exposed ones lef
   const present = ['/home/u/.ssh', '/home/u/.aws', '/home/u/.config/gh', '/home/u/.netrc', '/home/u/.git-credentials'];
   const hidden = bwrapArgs({ writable: [], home: '/home/u' }, (p) => present.includes(p));
   assert.deepEqual(pairs(hidden, '--tmpfs'), ['/tmp', '/home/u/.ssh', '/home/u/.config/gh', '/home/u/.aws']);
-  const devnull = hidden.flatMap((a, i) => (a === '--ro-bind' && hidden[i + 1] === '/dev/null' ? [hidden[i + 2]] : []));
+  const devnull = hidden.flatMap((a, i) => (a === '--ro-bind-try' && hidden[i + 1] === '/dev/null' ? [hidden[i + 2]] : []));
   assert.deepEqual(devnull, ['/home/u/.netrc', '/home/u/.git-credentials']);
   const gh = bwrapArgs({ writable: [], home: '/home/u', exposeCredentials: ['gh', 'git'] }, (p) => present.includes(p));
   assert.ok(!gh.includes('/home/u/.config/gh') && !gh.includes('/home/u/.git-credentials'), 'exposed');

@@ -5,9 +5,11 @@
  * It mirrors what Claude Code's own sandbox gives an agent in this app:
  *   - the whole filesystem read-only, except the agent's writable set (the
  *     same list Claude gets in sandbox.filesystem.allowWrite: its hive folder,
- *     the hive, the project or worktree, extra dirs such as the palace), plus a
- *     private /tmp of its own; inside the hive, the other agents' folders stay
- *     read-only (what the app's path guard enforces for Claude);
+ *     the hive's shared folders (the whole hive for god), the project or
+ *     worktree, extra dirs such as the palace), plus a private /tmp of its
+ *     own; inside the hive, the other agents' folders stay read-only, the
+ *     ones hired later included (Claude gets a denyWrite per folder that
+ *     exists, hive.ts otherAgentDirs);
  *   - the user's keys (~/.ssh…) hidden, and the cloud CLIs' logins unless
  *     the human exposed them to this agent (shared/cloudCredentials.ts);
  *   - folders it may not read at all (another agent's confidential vault)
@@ -133,13 +135,18 @@ export function bwrapArgs(p: BwrapProfile, exists: (path: string) => boolean): s
   const ro = clean(p.readOnly);
   for (const r of ro) args.push('--ro-bind-try', r, r);
   for (const w of writable) if (ro.some((r) => w.startsWith(`${r}/`))) args.push('--bind-try', w, w);
-  for (const f of clean(p.writableFiles)) if (exists(f)) args.push('--bind', f, f);
+  // -try: the file was there when the caller looked, but it can be gone by
+  // the time bwrap mounts it (a login refreshed by rename); bwrap then skips
+  // it instead of refusing to start ("Can't find source path").
+  for (const f of clean(p.writableFiles)) if (exists(f)) args.push('--bind-try', f, f);
   // Over every writable bind, so nothing reopens them.
   for (const c of clean(p.controls)) args.push('--ro-bind-try', c, c);
   // Hidden last, so a writable parent cannot uncover them.
   const home = hiddenHome(p);
   const hidden = clean([...home.dirs, WSL_INTEROP_DIR, ...(p.hide ?? [])]);
   for (const h of hidden) if (exists(h)) args.push('--tmpfs', h);
-  for (const f of clean([...home.files, ...(p.hideFiles ?? [])])) if (exists(f)) args.push('--ro-bind', '/dev/null', f);
+  // The same -try spelling as the other mounts (the source, /dev/null, is
+  // always there; the caller checked the target).
+  for (const f of clean([...home.files, ...(p.hideFiles ?? [])])) if (exists(f)) args.push('--ro-bind-try', '/dev/null', f);
   return args;
 }
