@@ -113,7 +113,7 @@ test('no false positives on paths, identifiers, versions, model names, code', ()
     'src/shared/agentSteps.ts', 'C:\\Users\\me\\proj\\file.txt', '/usr/lib/node_modules/@types/node@20.11.5/index.d.ts',
     'v1.2.3.4', 'version 10.0.19041.1', '1.2.3', 'release-1.2.3.4', 'claude-sonnet-4-5-20250929', 'gpt-4o-mini', 'gemini-2.5-pro',
     'AcmeCorpClient', 'acme_corp_id', 'useInitechHook', 'const SAP_FI_MODE = 1', 'git@github.com:org/repo.git',
-    'API_KEY===undefined', 'localhost 127.0.0.1 0.0.0.0', 'user1@example.invalid host1.example.invalid 192.0.2.7',
+    'API_KEY===undefined', 'localhost 127.0.0.1 0.0.0.0', 'user1@example.invalid host1.example.invalid',
     'INFOSEC_TEAM', 'see 2026-10-24 at 10:20', 'package@1.2.3', '@decorator.name', 'a.b.c.d', '{"name": "value"}'
   ].join('\n');
   assert.equal(a.pseudonymizeText(safe), safe);
@@ -182,7 +182,6 @@ test('requests: only text values change, never keys/model/tools/cache_control', 
 
 test('apiForPath', () => {
   assert.equal(apiForPath('/v1/messages?beta=true'), 'anthropic');
-  assert.equal(apiForPath('/v1/messages/count_tokens'), null);
   assert.equal(apiForPath('/v1/chat/completions'), 'openai-chat');
   assert.equal(apiForPath('/v1/responses'), 'openai-responses');
 });
@@ -378,4 +377,97 @@ test('a map with nothing in it leaves streams alone', () => {
   const s = anthropicFixture();
   const r = a.createStreamRestorer();
   assert.equal(r.push(s) + r.end(), s);
+});
+
+// ─── review fixes (fix/anonymize-leaks) ─────────────────────────────────────
+
+test('a dictionary host after "@" (git@host:org/repo, user@host) is redacted', () => {
+  const a = make({ domains: ['corp.acme.com'] });
+  const p = a.pseudonymizeText('git clone git@corp.acme.com:org/repo.git; ssh git@db1.corp.acme.com');
+  assert.ok(!p.includes('acme'), `leaked host: ${p}`);
+  assert.equal(a.restoreText(p), 'git clone git@corp.acme.com:org/repo.git; ssh git@db1.corp.acme.com');
+  // With emails off, the host part of an address is still hidden.
+  const b = make({ domains: ['corp.acme.com'], categories: { email: false } });
+  assert.ok(!b.pseudonymizeText('mail bob@corp.acme.com').includes('acme'));
+});
+
+test('Responses custom_tool_call / custom_tool_call_output are redacted and restored', () => {
+  const a = make();
+  const req = a.rewriteRequest({
+    model: 'gpt-5',
+    input: [
+      { type: 'custom_tool_call', call_id: 'c1', name: 'apply_patch', input: '*** Update File: x\n+ mail alice@acme.com on 10.1.2.3' },
+      { type: 'custom_tool_call_output', call_id: 'c1', output: 'patched for Initech' }
+    ]
+  }, 'openai-responses');
+  assert.equal(req.input[0].input, '*** Update File: x\n+ mail user1@example.invalid on 192.0.2.1');
+  assert.equal(req.input[1].output, 'patched for Term X1');
+  assert.equal(req.input[0].name, 'apply_patch');
+
+  const resp = a.restoreResponse({ output: [{ type: 'custom_tool_call', call_id: 'c2', name: 'apply_patch', input: 'to user1@example.invalid' }] }, 'openai-responses');
+  assert.equal(resp.output[0].input, 'to alice@acme.com');
+
+  let s = '';
+  for (const p of pieces('ping 192.0.2.1 and user1@example.invalid')) s += sse('response.custom_tool_call_input.delta', { type: 'response.custom_tool_call_input.delta', item_id: 'ct', output_index: 0, delta: p });
+  s += sse('response.custom_tool_call_input.done', { type: 'response.custom_tool_call_input.done', item_id: 'ct', output_index: 0, input: 'ping 192.0.2.1 and user1@example.invalid' });
+  s += sse('response.completed', { type: 'response.completed', response: { id: 'r', output: [] } });
+  const ev = parseSse(runChunks(a, Buffer.from(s), [7, 40, 41]));
+  assert.equal(ev.filter((e) => e.data.type === 'response.custom_tool_call_input.delta').map((e) => e.data.delta).join(''), 'ping 10.1.2.3 and alice@acme.com');
+  assert.equal(ev.find((e) => e.data.type === 'response.custom_tool_call_input.done').data.input, 'ping 10.1.2.3 and alice@acme.com');
+});
+
+test('count_tokens requests are anonymized like messages', () => {
+  assert.equal(apiForPath('/v1/messages/count_tokens'), 'anthropic');
+  assert.equal(apiForPath('/v1/messages/count_tokens?beta=true'), 'anthropic');
+});
+
+test('a real documentation-range IP never collides with an IP placeholder', () => {
+  const a = make();
+  // 10.0.0.5 takes 192.0.2.1; a real 192.0.2.1 later must not share it.
+  const p1 = a.pseudonymizeText('db at 10.0.0.5');
+  assert.equal(p1, 'db at 192.0.2.1');
+  const p2 = a.pseudonymizeText('docs use 192.0.2.1 and 192.0.2.2');
+  assert.ok(!/192\.0\.2\.1\b/.test(p2), `real 192.0.2.1 sent as an existing placeholder: ${p2}`);
+  assert.equal(a.restoreText(p1 + ' | ' + p2), 'db at 10.0.0.5 | docs use 192.0.2.1 and 192.0.2.2');
+  // A placeholder is never handed out when it was already seen as a real value.
+  const b = make();
+  assert.equal(b.pseudonymizeText('example 192.0.2.1'), 'example 192.0.2.1');
+  const q = b.pseudonymizeText('real 10.9.9.9');
+  assert.notEqual(q, 'real 192.0.2.1');
+  assert.equal(b.restoreText('example 192.0.2.1, ' + q), 'example 192.0.2.1, real 10.9.9.9');
+});
+
+test('streaming: an IP placeholder cut right after its trailing dot is not restored early', () => {
+  const a = make();
+  a.pseudonymizeText('10.0.0.5');
+  const whole = 'see 192.0.2.1.5 now';
+  assert.equal(a.restoreText(whole), whole, 'a longer dotted run is not the placeholder');
+  const r = a.textStream(false);
+  const out = r.push('see 192.0.2.1.') + r.push('5 now') + r.flush();
+  assert.equal(out, whole);
+});
+
+test('a term category named like an Object.prototype key does not crash', () => {
+  for (const category of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+    const a = make({ terms: [{ term: 'Zorblax', category }] });
+    assert.equal(a.pseudonymizeText('hi Zorblax'), 'hi Term X1', category);
+  }
+  const m = PseudonymMap.fromJSON({ v: 1, entries: [], counters: { 'term:constructor': 2 } });
+  assert.doesNotThrow(() => m.placeholderFor('term:constructor', 'x'));
+});
+
+test('tool-call JSON arguments keep big integers and number spelling intact', () => {
+  const a = make();
+  const args = '{"id":12345678901234567890,"f":1.0,"e":1e2,"to":"alice@acme.com","k":"\\u00e9"}';
+  const out = a.rewriteRequest({ messages: [{ role: 'assistant', content: null, tool_calls: [{ id: 'c', type: 'function', function: { name: 'f', arguments: args } }] }] }, 'openai-chat');
+  assert.equal(out.messages[0].tool_calls[0].function.arguments, '{"id":12345678901234567890,"f":1.0,"e":1e2,"to":"user1@example.invalid","k":"\\u00e9"}');
+  const resp = a.rewriteRequest({ input: [{ type: 'function_call', call_id: 'x', name: 'f', arguments: '{"alice@acme.com": 9007199254740993, "v": "alice@acme.com"}' }] }, 'openai-responses');
+  assert.equal(resp.input[0].arguments, '{"alice@acme.com": 9007199254740993, "v": "user1@example.invalid"}');
+});
+
+test('4-part version strings after a version keyword are not masked as IPv4', () => {
+  const a = make();
+  const safe = 'version 1.2.3.4, Version: 4.3.2.1, ver 2.0.0.1, ver. 3.1.0.2, v 5.6.7.8';
+  assert.equal(a.pseudonymizeText(safe), safe);
+  assert.equal(a.pseudonymizeText('host 10.1.2.3 and server 1.2.3.4'), 'host 192.0.2.1 and server 192.0.2.2');
 });
