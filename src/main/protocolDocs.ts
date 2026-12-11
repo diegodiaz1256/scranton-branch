@@ -8,6 +8,9 @@
  * file answers which question and who it is for, so an agent opens only that.
  */
 
+import { HIRE_ACCENTS, HIRE_CHARACTERS, HIRE_LIMITS as L } from '../shared/hire';
+import { INBOX_RULES } from '../shared/hiveNudge';
+
 export const GENERATED_DOC_NOTICE =
   '<!-- Generated and managed by Scranton Branch. Local edits may be replaced during hive bootstrap. -->';
 
@@ -54,12 +57,20 @@ Every file has a single writer, and only the harness runs git.`
   "subject": "one-line summary",
   "body": "the details",
   "conversation": "carry this across a thread (optional)",
-  "in_reply_to": "<message id you're replying to> (optional)"
+  "in_reply_to": "<message id you're replying to> (optional)",
+  "supersedes": "<id of your own earlier message this one replaces> (optional)"
 }
 \`\`\`
 
 The harness fills in \`id\`, \`from\`, \`hops\`, and timestamps. An \`id\` or \`from\` you write is replaced
 (your \`id\` travels as \`agent_id_hint\`, and an \`in_reply_to\` naming it still threads).
+
+- A \`done\` or \`refuse\` reply with \`in_reply_to\` (or an \`inform\` answering an \`inform\`) files the message it
+  answers under your \`inbox/.done/\` once it is delivered. An \`agree\`, \`query\` or \`propose\` leaves it open.
+- \`supersedes\` corrects or cancels a message you sent earlier: if the recipient has not handled it
+  yet, the harness files it under their \`inbox/.done/\` (marked \`superseded_by\`) so it is never acted on.
+
+**Reading your inbox.** ${INBOX_RULES}
 
 - Only \`request\`, \`query\` and \`propose\` expect a reply. \`inform\` and \`done\` are terminal — don't
   reply to them, or two agents loop forever.
@@ -198,10 +209,12 @@ when it arrives.`
     who: 'orchestrator',
     when: 'who is doing what, live state, costs',
     body: `- \`fleet.json\` — refreshed continuously: each agent's tokens, cost, status, breaker level, last tool,
-  last-active time and inbox backlog. Your source of truth for the floor.
+  last-active time, inbox backlog and \`inboxUnreadSince\` (when its oldest unread message arrived).
+  Your source of truth for the floor.
 - \`registry.json\` — the roster; \`log.jsonl\` — the event feed. An archived entry with
   \`supersededBy\` is an old copy of a live agent with the same name: use that id. Mail to an archived
-  id goes to its one live namesake (you are told the live id), or is filed and you are told who is around.
+  id goes to its recorded successor (\`supersededBy\`, followed to a live agent) or else its one live
+  namesake (you are told the live id); otherwise it is filed and you are told who replaced it and who is around.
 - One agent in depth: its \`agents/<id>/memory.md\` and \`inbox/\`, or send it a \`query\`.
 
 \`claude agents\` does NOT list the office's agents: they are started by the app, not by you.
@@ -299,12 +312,22 @@ its inbox. An invalid file comes back to your inbox as \`[hire manifest rejected
   "provider": "claude | codex | cursor | antigravity",
   "model": "model id (optional)",
   "character": "office cast sprite, e.g. dwight (optional)",
+  "accent": "card color, e.g. mint (optional)",
   "cwd": "/absolute/path of the folder it works in (optional; defaults to the first project)",
   "sessionId": "a Claude session id to continue with --resume (optional)",
   "isolate": false,
   "tokenCap": 0
 }
 \`\`\`
+
+Limits (characters, after trimming): \`name\` ${L.name} (required), \`description\` ${L.description},
+\`goal\` ${L.goal}, \`model\` ${L.model} (letters, digits, spaces and . _ - ( ) [ ] / : @ + only),
+\`author\` ${L.author}, \`homepage\` ${L.homepage} (https), \`cwd\` ${L.cwd}, \`sessionId\` ${L.sessionId};
+\`capabilities\` at most ${L.capabilities} tags (longer tags are cut to ${L.capabilityLength} chars), \`commandFlags\` at most ${L.commandFlags}
+(only --model, --max-turns, --output-format, --verbose). Going over a limit rejects the manifest.
+\`character\` must be one of: ${HIRE_CHARACTERS.join(', ')}. \`accent\` must be one of:
+${HIRE_ACCENTS.join(', ')}. Any other value (a name, a long text) is ignored and the default is used;
+it does not reject the manifest.
 
 \`tokenCap\` 0 means no cap. A \`cwd\` that is not a project yet is added as one when the human
 confirms. Write several manifests to propose several hires: the human reviews them one after another,

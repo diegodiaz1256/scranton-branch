@@ -668,6 +668,7 @@
     "errName": "Name is required",
     "errFolder": "Pick a folder first",
     "errCommand": "Command is required",
+    "stillStarting": "{{name}} is still starting. It will appear on the floor when it is ready, so there is no need to hire it again.",
     "hireProgress": "hire {{current}} of {{total}}",
     "skipHire": "skip hire",
     "cv": {

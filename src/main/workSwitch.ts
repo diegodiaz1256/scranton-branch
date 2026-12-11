@@ -70,6 +70,10 @@ export interface WorkSwitchDeps {
   terminalTail(id: string): string;
   /** Mail the agent filed since `since`, as it names the files. */
   recentlyFiled(id: string, since: number): string[];
+  /** The message files in its inbox now, oldest first (null: unreadable).
+   *  Named in the resume so the new session does not trust a note's word
+   *  on what the inbox holds. */
+  pendingInbox?(id: string): string[] | null;
   enqueue(id: string, text: string): void;
   withdraw(id: string, text: string): void;
   /** Hold (true) or let go (false) the app's inbox nudges for this agent: while
@@ -267,7 +271,8 @@ export class WorkSwitchClearer {
         standingPath: d.standingPath(id),
         // A margin before the request: the work order usually lands in the
         // same minute the card moves.
-        recentlyFiled: d.recentlyFiled(id, p.requestedAt - 10 * 60_000)
+        recentlyFiled: d.recentlyFiled(id, p.requestedAt - 10 * 60_000),
+        pendingInbox: d.pendingInbox?.(id) ?? undefined
       }));
       this.pending.delete(id);
       this.sessions.set(id, now);

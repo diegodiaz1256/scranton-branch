@@ -1,13 +1,28 @@
 import { spawn } from 'node:child_process';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
 import { lstat, readdir, rmdir, unlink } from 'node:fs/promises';
 import { openForRead, safeResolve } from './fs';
-import { gitInvocation, parseWslPath, toWslUnc } from './wsl';
+import { gitInvocation, gitIsLight, parseWslPath, toLinuxPath, toWslUnc } from './wsl';
+import { WslGitBatcher } from './wslGitBatch';
+
+const wslGit = new WslGitBatcher();
 
 /** Run git in `cwd` with `args`. Returns stdout text or an error. */
 function runGit(cwd: string, args: string[], timeoutMs = 8000): Promise<{
   ok: true; stdout: string;
 } | { ok: false; error: string }> {
+  const w = process.platform === 'win32' ? parseWslPath(cwd) : null;
+  if (w && gitIsLight(args)) {
+    // Read-only calls into a WSL repo share one wsl.exe (wslGitBatch.ts).
+    const linuxArgs = args.map((a) => (/^[A-Za-z]:[\\/]/.test(a) || parseWslPath(a) ? toLinuxPath(a, w.distro) ?? a : a));
+    return wslGit.run(w.distro, w.linuxPath, linuxArgs, timeoutMs).then(
+      (r) => (r.code === 0
+        ? { ok: true as const, stdout: r.stdout.toString('utf8') }
+        : { ok: false as const, error: r.stderr.toString('utf8').trim() || `git exited ${r.code}` }),
+      (e: Error) => ({ ok: false as const, error: e.message })
+    );
+  }
   return new Promise((resolve) => {
     // Inside the distro for a WSL floor (wsl.ts gitInvocation).
     const inv = gitInvocation(cwd, args);
@@ -262,17 +277,78 @@ function agentBranchFor(wtPath: string): string {
   return `agent/${slug}`;
 }
 
+/** What a worktree is cut from, resolved ONCE at hire time: the branch checked
+ *  out in `cwd` (null when HEAD is detached) and the commit it points at. The
+ *  commit is what "commits ahead of base" is counted from, so the count is the
+ *  agent's own work even if the branch moves, is renamed or was guessed wrong
+ *  (a detached HEAD used to fall back to the name 'main'). */
+export interface WorktreeBase {
+  branch: string | null;
+  sha: string | null;
+}
+
+export async function resolveWorktreeBase(cwd: string): Promise<WorktreeBase> {
+  const br = await getBranch(cwd);
+  const branch = 'current' in br && br.current ? br.current : null;
+  const head = await runGit(cwd, ['rev-parse', '--verify', 'HEAD']);
+  const sha = head.ok && /^[0-9a-f]{7,64}$/i.test(head.stdout.trim()) ? head.stdout.trim() : null;
+  return { branch, sha };
+}
+
+/** "branch@sha8" for logs and notices; either part may be missing. */
+export function worktreeBaseLabel(branch: string | null | undefined, sha: string | null | undefined): string {
+  const short = sha ? sha.slice(0, 8) : '';
+  if (branch && short && branch !== sha) return `${branch}@${short}`;
+  return branch || short || 'HEAD';
+}
+
+/** One spelling of a path for comparing it with what git reports: resolved,
+ *  symlinks and Windows 8.3 short names expanded (git prints the long,
+ *  real path: `C:/Users/RUNNER~1/...` vs `C:/Users/runneradmin/...`), one kind
+ *  of slash, no trailing slash, and case-folded on Windows. A path that does
+ *  not exist is compared as resolved. */
+export function canonicalPath(p: string): string {
+  let out = resolve(p);
+  try { out = realpathSync.native(out); } catch { /* missing: keep resolved */ }
+  out = out.replace(/[\\/]+/g, '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? out.toLowerCase() : out;
+}
+
+export function samePath(a: string, b: string): boolean {
+  return canonicalPath(a) === canonicalPath(b);
+}
+
 /** Provision an isolated git worktree for an agent at `wtPath`, branching off
- *  `baseBranch`. Tries to create a fresh `agent/<id>` branch first; if that
- *  branch already exists, falls back to checking out `baseBranch` directly. */
+ *  `baseRef` (a branch name or a commit). Tries to create a fresh `agent/<id>`
+ *  branch first. If that branch already exists (a re-hire under a reused id),
+ *  the worktree checks it out instead: the old fallback checked out `baseRef`
+ *  itself, which put the agent on the base branch (or failed, the base being
+ *  checked out already). Checking out `baseRef` stays as the last resort. */
 export async function addWorktree(
-  cwd: string, wtPath: string, baseBranch: string
-): Promise<{ ok: boolean; error?: string }> {
+  cwd: string, wtPath: string, baseRef: string
+): Promise<{ ok: boolean; error?: string; branch?: string; reused?: boolean }> {
   const branch = agentBranchFor(wtPath);
-  const fresh = await runGit(cwd, ['worktree', 'add', wtPath, '-b', branch, baseBranch]);
-  if (fresh.ok) return { ok: true };
-  // Branch likely already exists (or the path is taken) — retry without -b.
-  const fallback = await runGit(cwd, ['worktree', 'add', wtPath, baseBranch]);
+  // Already there: a registered worktree at this path on this agent's branch
+  // (an earlier start of the same id that failed after creating it). Re-enter
+  // it; every `worktree add` below would fail on the taken path and the agent
+  // would run unisolated in the user's checkout.
+  const existing = await listWorktrees(cwd);
+  if (Array.isArray(existing)) {
+    const same = (a: string, b: string): boolean => samePath(a, b);
+    const hit = existing.find((w) => same(w.path, wtPath));
+    if (hit) {
+      if (hit.branch === branch && existsSync(wtPath)) return { ok: true, branch, reused: true };
+      return { ok: false, error: `${wtPath} is already a worktree on ${hit.branch ?? 'a detached HEAD'}` };
+    }
+  }
+  const fresh = await runGit(cwd, ['worktree', 'add', wtPath, '-b', branch, baseRef]);
+  if (fresh.ok) return { ok: true, branch };
+  const exists = await runGit(cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
+  if (exists.ok) {
+    const reuse = await runGit(cwd, ['worktree', 'add', wtPath, branch]);
+    if (reuse.ok) return { ok: true, branch, reused: true };
+  }
+  const fallback = await runGit(cwd, ['worktree', 'add', wtPath, baseRef]);
   if (fallback.ok) return { ok: true };
   return { ok: false, error: fallback.error };
 }
@@ -318,25 +394,35 @@ export async function removeWorktree(
  *  / open PR" work. Fails SAFE: any git query we can't run is treated as "there
  *  might be work" → keep, so an uncertain state never triggers an auto-remove. */
 export async function worktreeHasUnintegratedWork(
-  wtPath: string, baseBranch: string
+  wtPath: string, baseBranch: string, baseSha?: string | null
 ): Promise<{ keep: boolean; detail: string; branch: string; dirty: boolean; ahead: number }> {
   const br = await getBranch(wtPath);
   const branch = 'current' in br && br.current ? br.current : '(detached)';
   // Uncommitted or untracked changes?
   const status = await runGit(wtPath, ['status', '--porcelain']);
   const dirty = status.ok ? status.stdout.trim().length > 0 : true; // unknown → assume dirty
-  // Commits on HEAD not reachable from the base branch?
+  // Commits on HEAD not reachable from the base? Counted from the commit the
+  // worktree was cut from when it is known, so the number is the agent's own
+  // work, not the distance to whatever the base branch name points at now.
+  const from = baseSha || baseBranch;
   let ahead = 0;
   let aheadKnown = true;
-  const rl = await runGit(wtPath, ['rev-list', '--count', `${baseBranch}..HEAD`]);
-  if (rl.ok) {
+  const count = async (ref: string): Promise<number | null> => {
+    const rl = await runGit(wtPath, ['rev-list', '--count', `${ref}..HEAD`]);
+    if (!rl.ok) return null;
     const n = parseInt(rl.stdout.trim(), 10);
-    ahead = Number.isFinite(n) ? n : 0;
-  } else {
-    aheadKnown = false; // unknown → assume there is work
+    return Number.isFinite(n) ? n : 0;
+  };
+  const n = await count(from);
+  if (n === null) aheadKnown = false; // unknown → assume there is work
+  else ahead = n;
+  // Its own commits that already landed in the base branch are integrated.
+  let integrated = false;
+  if (aheadKnown && ahead > 0 && baseSha && baseBranch && baseBranch !== baseSha) {
+    integrated = (await count(baseBranch)) === 0;
   }
-  const keep = dirty || ahead > 0 || !aheadKnown;
-  const detail = `dirty=${dirty}, commitsAheadOf(${baseBranch})=${aheadKnown ? ahead : 'unknown'}`;
+  const keep = dirty || (ahead > 0 && !integrated) || !aheadKnown;
+  const detail = `dirty=${dirty}, commitsAheadOf(${worktreeBaseLabel(baseBranch, baseSha)})=${aheadKnown ? ahead : 'unknown'}${integrated ? `, already in ${baseBranch}` : ''}`;
   return { keep, detail, branch, dirty, ahead };
 }
 

@@ -256,6 +256,9 @@ interface State {
   /** Permanently forget an archived agent (drops the renderer entry only; the
    *  hive registry keeps its record). */
   removeArchivedAgent: (id: string) => void;
+  /** Add archived entries the roster never had (agents main archived at boot
+   *  that ran without a card). Ids already on the roster are skipped. */
+  addArchivedAgents: (agents: Agent[]) => void;
   /** Drop one agent from the restorable list (it was respawned or dismissed). */
   removeRestorableAgent: (id: string) => void;
   reorderAgents: (fromId: string, toId: string) => void; // move agent fromId into toId's slot (AgentStrip drag-reorder) and persist the new order
@@ -887,6 +890,15 @@ export const useStore = create<State>((set, get) => ({
     set((s) => {
       if (!s.archivedAgents.some((a) => a.id === id)) return s;
       const archivedAgents = s.archivedAgents.filter((a) => a.id !== id);
+      persistArchived(archivedAgents);
+      return { archivedAgents };
+    }),
+  addArchivedAgents: (incoming) =>
+    set((s) => {
+      const known = new Set([...s.agents, ...s.archivedAgents, ...s.restorableAgents].map((a) => a.id));
+      const fresh = incoming.filter((a) => !known.has(a.id));
+      if (fresh.length === 0) return s;
+      const archivedAgents = [...s.archivedAgents, ...fresh.map((a) => ({ ...a, archived: true, ptyId: undefined }))];
       persistArchived(archivedAgents);
       return { archivedAgents };
     }),

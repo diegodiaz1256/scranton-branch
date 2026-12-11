@@ -1,5 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { useStore, type Agent, type QueuedMessage, type StationKind, type ToolKind } from '@/store/store';
+import { adoptedAgent, stagePendingSpawn, takePendingSpawnEntry } from '@/store/pendingSpawns';
+import { orphanedAgentCards } from '../../../shared/orphanedAgents';
 import {
   buildSpawnCommand,
   ASSISTANT_MODEL,
@@ -482,17 +484,11 @@ export function useHive(config: HarnessConfig | null): void {
         // fresh session. Without this the most important context on the floor —
         // the orchestrator's — was lost on every restart.
         resume: true,
-        hive: { id: GOD_ID, name: godName, provider: godProvider, cwd: config.harnessHome!, isGod: true, role: 'orchestrator (god)' }
+        hive: { id: GOD_ID, name: godName, provider: godProvider, cwd: config.harnessHome!, isGod: true, role: 'orchestrator (god)' },
+        adoptLate: true
       });
       if (cancelled) { godSpawning.current = false; return; }
-      if (!res.ok) {
-        godSpawning.current = false;
-        useStore.getState().setGodError(res.error ?? 'the orchestrator did not start');
-        useStore.getState().setGodStatus('failed');
-        return;
-      }
-      useStore.getState().setGodError(null);
-      const god: Agent = {
+      const godCard = (): Agent => ({
         id: GOD_ID,
         name: godName,
         character: 'michael',
@@ -511,8 +507,22 @@ export function useHive(config: HarnessConfig | null): void {
         model: godModel,
         isGod: true,
         recentTextTs: Date.now()
-      };
-      useStore.getState().addAgent(god);
+      });
+      if (res.pending) {
+        // Still starting after main's watchdog: it stays 'booting', and the
+        // card goes on the floor (and the status to ready) when main adopts it.
+        godSpawning.current = false;
+        stagePendingSpawn(godCard());
+        return;
+      }
+      if (!res.ok) {
+        godSpawning.current = false;
+        useStore.getState().setGodError(res.error ?? 'the orchestrator did not start');
+        useStore.getState().setGodStatus('failed');
+        return;
+      }
+      useStore.getState().setGodError(null);
+      useStore.getState().addAgent(godCard());
       useStore.getState().setGodStatus('ready');
 
       // Kick Michael off once his TUI is up. Always re-enable remote control so
@@ -802,7 +812,7 @@ export function useHive(config: HarnessConfig | null): void {
             // inbox as the authority rather than at the list.
             useStore.getState().enqueueMessage(
               a.id,
-              inboxNudgeText(fresh.map((m) => m.id)),
+              inboxNudgeText(fresh),
               { precondition: 'inbox-nonempty' }
             );
             for (const m of fresh) seen.add(m.id);
@@ -1112,6 +1122,20 @@ export function useHive(config: HarnessConfig | null): void {
       if (!rec?.id) return;
       // addAgent is idempotent, but bail early if the renderer already carded it.
       if (useStore.getState().agents.some((a) => a.id === rec.id)) return;
+      // A start that outlived the spawn watchdog: the caller kept the card it
+      // built (Add-Agent, Restore team / Reopen, the orchestrator), or, after a
+      // renderer reload, the roster still has its restorable/archived entry.
+      // Use that one rather than a generic card that loses its look and recipe.
+      const st = useStore.getState();
+      const known = takePendingSpawnEntry(rec.id)?.agent
+        ?? st.restorableAgents.find((a) => a.id === rec.id)
+        ?? st.archivedAgents.find((a) => a.id === rec.id);
+      if (known) {
+        const adopted = adoptedAgent(known, rec);
+        st.addAgent(adopted);
+        if (adopted.isGod) { st.setGodError(null); st.setGodStatus('ready'); }
+        return;
+      }
       // An explicit character wins; otherwise infer it from the name, which is
       // what makes "spawn one called Meredith" land on the Meredith avatar with
       // nothing else asked for. The explicit field covers what inference cannot
@@ -1143,13 +1167,15 @@ export function useHive(config: HarnessConfig | null): void {
         action: 'starting up',
         progress: 0,
         currentStation: 'desk',
-        ptyId: rec.id,
+        ptyId: rec.ptyId ?? rec.id,
         command: rec.command,
         provider: rec.provider as Agent['provider'],
-        isGod: false,
+        isGod: rec.isGod === true,
+        ...(rec.isAssistant ? { isAssistant: true } : {}),
         recentTextTs: Date.now()
       };
       useStore.getState().addAgent(agent);
+      if (agent.isGod) { useStore.getState().setGodError(null); useStore.getState().setGodStatus('ready'); }
     };
     const offSpawn = window.cth.onHiveAgentSpawned?.(card);
     // A worker the main process spawned before this listener existed (a queued
@@ -1158,7 +1184,60 @@ export function useHive(config: HarnessConfig | null): void {
     const offArchive = window.cth.onHiveAgentArchived?.((e) => {
       if (e?.id) useStore.getState().archiveAgent(e.id);
     });
-    return () => { offSpawn?.(); offArchive?.(); };
+    // A start that outlived the watchdog failed after all (main also shows a
+    // notification): drop the card kept for it and undo what its hire set up.
+    const offLateFail = window.cth.onHiveSpawnLateFailed?.((e) => {
+      if (!e?.id) return;
+      const entry = takePendingSpawnEntry(e.id);
+      if (!entry) return;
+      console.error(`[spawn] ${e.id} failed after the app stopped waiting: ${e.error}`);
+      if (entry.undoTokenCap) void window.cth.setAgentTokenCap(e.id, undefined).catch(() => undefined);
+      if (entry.agent.isGod) {
+        useStore.getState().setGodError(e.error || 'the orchestrator did not start');
+        useStore.getState().setGodStatus('failed');
+      }
+    });
+    return () => { offSpawn?.(); offArchive?.(); offLateFail?.(); };
+  }, [config?.onboardingComplete]);
+
+  // 5b') Agents main archived at boot because no terminal owned them, that this
+  //      roster never carded (one whose start outlived the spawn watchdog ran
+  //      unseen). Put them in the archived list so Manager shows them and
+  //      Reopen can bring them back; otherwise they were archived invisibly.
+  useEffect(() => {
+    if (!config?.onboardingComplete) return;
+    void Promise.all([window.cth.hiveOrphanedAtBoot?.() ?? Promise.resolve([]), window.cth.hiveRegistry()])
+      .then(([ids, reg]) => {
+        if (!ids.length) return;
+        const { agents, archivedAgents, restorableAgents } = useStore.getState();
+        const known = new Set([...agents, ...archivedAgents, ...restorableAgents].map((a) => a.id));
+        const home = config.harnessHome;
+        const cards = orphanedAgentCards(reg.agents ?? {}, ids, known, home ? `${home.replace(/[\\/]+$/, '')}/worktrees` : undefined);
+        useStore.getState().addArchivedAgents(cards.map((c) => {
+          const character = OFFICE_CAST.find((m) => m.displayName.toLowerCase() === c.name.trim().toLowerCase())?.name ?? DEFAULT_CHARACTER;
+          let h = 0;
+          for (const ch of c.id) h = (h + ch.charCodeAt(0)) % SPAWN_ACCENTS.length;
+          const agent: Agent = {
+            id: c.id,
+            name: c.name,
+            character,
+            accent: SPAWN_ACCENTS[h],
+            description: c.role || 'a fresh harness',
+            project: c.cwd.split(/[\\/]/).filter(Boolean).pop() || 'hive',
+            tmuxTarget: '',
+            cwd: c.cwd,
+            status: 'idle',
+            action: 'archived',
+            progress: 0,
+            provider: c.provider as Agent['provider'],
+            isGod: false,
+            archived: true,
+            ...(c.worktreePath ? { worktreePath: c.worktreePath } : {})
+          };
+          return agent;
+        }));
+      })
+      .catch(() => { /* hive not ready, or an older main */ });
   }, [config?.onboardingComplete]);
 
   // 5c) v0.3.4 voice bridge: main stages queue insertions (clear_context) and
@@ -1323,7 +1402,7 @@ export function useHive(config: HarnessConfig | null): void {
         // it if it still exists, else fall back to the base cwd — same as restoreTeam.
         let cwd = a.cwd;
         if (a.worktreePath && (await window.cth.gitIsRepo(a.worktreePath))) cwd = a.worktreePath;
-        await window.cth.killPty(deadId);
+        await window.cth.killPty(deadId, { restart: true });
         // Soft-reset the pooled xterm in place (no-op if none): re-arm input and
         // clear the stale frame so the revived TUI paints clean — like the button.
         resetTerminal(deadId);
