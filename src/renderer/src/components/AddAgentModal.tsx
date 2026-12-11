@@ -8,7 +8,8 @@ import { ProviderLogo } from './ProviderLogo';
 import { useStore, type Agent } from '@/store/store';
 import { OFFICE_CAST, DEFAULT_CHARACTER, type OfficeCharacterName } from '@/scene/office/cast';
 import { type AccentColorName } from '@/design/tokens';
-import type { HireManifest } from '@shared/hire';
+import { hireIdMemo, type HireManifest } from '@shared/hire';
+import { isPendingSpawn, stagePendingSpawn } from '@/store/pendingSpawns';
 import { hireQueueProgress } from '@shared/hireQueue';
 import { MCP_CATALOG } from '@shared/mcpCatalog';
 import { folderName } from '@shared/folderName';
@@ -125,10 +126,6 @@ const SECTIONS: { key: SectionKey; labelKey: string; hintKey: string }[] = [
   { key: 'engine',    labelKey: 'addAgent.sections.engine.label',    hintKey: 'addAgent.sections.engine.hint' },
   { key: 'briefing',  labelKey: 'addAgent.sections.briefing.label',  hintKey: 'addAgent.sections.briefing.hint' }
 ];
-
-function uniqueId(name: string): string {
-  return `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now().toString(36)}`;
-}
 
 export interface AddAgentModalProps {
   onClose: () => void;
@@ -248,7 +245,12 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
   // Note shown when the folder was auto-filled from the pasted session id.
   const [folderNote, setFolderNote] = useState<string | undefined>();
   const [error, setError] = useState<string | undefined>();
+  // Not an error: the start outlived main's watchdog and is still running.
+  const [notice, setNotice] = useState<string | undefined>();
   const [busy, setBusy] = useState(false);
+  // One agent id per hire under review (per manifest, or for this hand-filled
+  // form), so a second Spawn click can never hire the same agent twice.
+  const [agentIdFor] = useState(() => hireIdMemo());
   // Which config section the left sidebar index is showing.
   const [section, setSection] = useState<SectionKey>('identity');
   // "Generate a hire with AI" helper — reveals a copy-paste prompt (item 7).
@@ -404,6 +406,7 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
 
   const submit = async () => {
     setError(undefined);
+    setNotice(undefined);
     // A required field can live in a section the user hasn't opened, so jump to
     // the offending section as we surface the error — the field is never hidden.
     if (!name.trim()) { setError(tr('addAgent.errName')); setSection('identity'); return; }
@@ -411,7 +414,7 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
     if (!command.trim()) { setError(tr('addAgent.errCommand')); setSection('engine'); return; }
 
     setBusy(true);
-    const id = uniqueId(name);
+    const id = agentIdFor(pendingHire?.reviewToken ?? pendingHire ?? 'manual', name);
     const ptyId = `pty-${id}`;
     // Split the editable command field into argv-style pieces for node-pty.
     // Quote-aware so an agy model label like "Gemini 3.1 Pro (High)" — or any
@@ -440,8 +443,77 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
         role: description.trim() || undefined,
         // A hire manifest may carry validated capability tags (routing hints).
         capabilities: hireMeta?.capabilities
-      }
+      },
+      // If the start outlives main's watchdog, main cards it (the one kept below)
+      // when it is up instead of leaving it to run unseen.
+      adoptLate: true
     });
+    type SpawnAnswer = { cwd?: string; worktreePath?: string; resumeNotFound?: boolean; seedPrompt?: string };
+    // With git isolation the agent RUNS in its own worktree, but its PROJECT is
+    // still the folder the user picked. Labelling the agent with the worktree's
+    // name was the visible half; the damaging half was promoting that worktree
+    // into registeredRepos below, which turned the project quick-picks into a
+    // list of throwaway worktrees. Mirrors the `isolate` sent to main, which is
+    // forced off while resuming.
+    const projectCwdFor = (r: SpawnAnswer): string => ((!resuming && isolate) ? cwd.trim() : (r.cwd || cwd));
+    const buildAgent = (spawnRes: SpawnAnswer): Agent => {
+      // Main expands `~` at ingestion and echoes back the absolute path it actually
+      // spawned into — record THAT, so this agent's cwd matches the hive registry
+      // (and survives a restart, where nothing re-expands it).
+      const spawnedCwd = spawnRes.cwd || cwd;
+      const projectCwd = projectCwdFor(spawnRes);
+      return {
+        id,
+        name: name.trim(),
+        character,
+        accent,
+        description: description.trim() || 'a fresh harness',
+        project: folderName(projectCwd),
+        tmuxTarget: '',
+        cwd: spawnedCwd,
+        goal: goal.trim() || undefined,
+        status: 'idle',
+        action: resuming && spawnRes.resumeNotFound ? 'session not found — fresh start' : 'starting up',
+        progress: 0,
+        currentStation: 'desk',
+        ptyId,
+        command: command.trim(),
+        provider,
+        model,
+        // Persist the resolved worktree path (set only when isolation provisioned
+        // one) so a restart can re-enter this exact worktree — see restoreTeam.
+        worktreePath: spawnRes.worktreePath,
+        // Crush (seedDelivery:'type-into-tui') hands its hive protocol back here
+        // instead of on argv; useHive types it into the TUI after boot. (ondev-b)
+        seedPrompt: spawnRes.seedPrompt,
+        recentTextTs: Date.now()
+      };
+    };
+    // Still starting (main stopped waiting, the start goes on) or a retry of a
+    // start that is: the agent appears on the floor once it is up. Not an
+    // error, which would invite hiring it again.
+    if (spawnRes.pending || (!spawnRes.ok && isPendingSpawn(id) && (spawnRes.error ?? '').includes('already exists'))) {
+      setNotice(tr('addAgent.stillStarting', { name: name.trim() }));
+      if (spawnRes.pending) {
+        stagePendingSpawn(buildAgent(spawnRes), { undoTokenCap: !!hireMeta?.tokenCap });
+        // Same order as a finished hire: the cap is persisted and the latest
+        // config handed back to App BEFORE the batch advances, so the next
+        // review never writes from a stale config.
+        if (hireMeta?.tokenCap) {
+          try {
+            const updated = await window.cth.setAgentTokenCap(id, hireMeta.tokenCap);
+            onConfigChange?.(updated);
+          } catch { /* best-effort */ }
+        }
+      }
+      setBusy(false);
+      // This hire is decided: take it off the review queue (marks a
+      // research/hires/ manifest reviewed). Left at the head, closing the modal
+      // deferred it back to research/hires/, the next offer opened a new review
+      // with a new id, and the same agent was hired twice.
+      if (pendingHire) advanceHireReview();
+      return;
+    }
     if (!spawnRes.ok) {
       setBusy(false);
       setError(spawnRes.error ?? 'spawn failed');
@@ -453,43 +525,8 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
       console.warn(`[add-agent] resume session "${resumeSessionId.trim()}" not found — started a fresh session`);
     }
 
-    // Main expands `~` at ingestion and echoes back the absolute path it actually
-    // spawned into — record THAT, so this agent's cwd matches the hive registry
-    // (and survives a restart, where nothing re-expands it).
-    const spawnedCwd = spawnRes.cwd || cwd;
-    // With git isolation the agent RUNS in its own worktree, but its PROJECT is
-    // still the folder the user picked. Labelling the agent with the worktree's
-    // name was the visible half; the damaging half was promoting that worktree
-    // into registeredRepos below, which turned the project quick-picks into a
-    // list of throwaway worktrees. Mirrors the `isolate` sent to main, which is
-    // forced off while resuming.
-    const projectCwd = (!resuming && isolate) ? cwd.trim() : spawnedCwd;
-    const agent: Agent = {
-      id,
-      name: name.trim(),
-      character,
-      accent,
-      description: description.trim() || 'a fresh harness',
-      project: folderName(projectCwd),
-      tmuxTarget: '',
-      cwd: spawnedCwd,
-      goal: goal.trim() || undefined,
-      status: 'idle',
-      action: resuming && spawnRes.resumeNotFound ? 'session not found — fresh start' : 'starting up',
-      progress: 0,
-      currentStation: 'desk',
-      ptyId,
-      command: command.trim(),
-      provider,
-      model,
-      // Persist the resolved worktree path (set only when isolation provisioned
-      // one) so a restart can re-enter this exact worktree — see restoreTeam.
-      worktreePath: spawnRes.worktreePath,
-      // Crush (seedDelivery:'type-into-tui') hands its hive protocol back here
-      // instead of on argv; useHive types it into the TUI after boot. (ondev-b)
-      seedPrompt: spawnRes.seedPrompt,
-      recentTextTs: Date.now()
-    };
+    const agent = buildAgent(spawnRes);
+    const projectCwd = projectCwdFor(spawnRes);
     addAgent(agent);
     // Remember the folder for the next hire: promote it to the front of the
     // registeredRepos quick-picks (the modal's default cwd) so back-to-back
@@ -1090,6 +1127,18 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
                 )}
               </div>
             </div>
+
+            {notice && !error && (
+              <div role="status" style={{
+                padding: '6px 10px',
+                background: 'var(--cth-cream-100)',
+                boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)',
+                fontSize: 13,
+                color: 'var(--cth-ink-900)'
+              }}>
+                {notice}
+              </div>
+            )}
 
             {error && (
               <div style={{

@@ -300,37 +300,40 @@ export function PtyTerminalView({ ptyId, onStreamData, onUserPrompt, onToggleFul
       e.dataTransfer.dropEffect = 'copy';
     }
   };
+  // SECURITY: a dropped filename is attacker-controllable; inject it as an
+  // INERT single shell token in the NATIVE backslash-escaped style (what macOS
+  // Terminal/iTerm emit on drag-drop, and the format Claude Code recognizes to
+  // attach a dropped file). (1) Strip ALL control chars first - newline/CR
+  // would be delivered as Enter by writePty and AUTO-SUBMIT the line; ESC would
+  // inject raw terminal escape sequences. (2) Backslash-escape the backslash
+  // itself and every shell metacharacter that could act on Enter (space $ ` " '
+  // ; | & < > ( ) { } [ ] * ? ! ~ #) so the path stays one literal token.
+  // (String.fromCharCode keeps backslashes/control chars out of this source.)
+  const escapeDroppedPath = (p: string): string => {
+    const BS = String.fromCharCode(92);
+    const CTRL = new RegExp('[' + String.fromCharCode(0) + '-' + String.fromCharCode(31) + String.fromCharCode(127) + ']', 'g');
+    // Backslash is FIRST in the set so escaping each ORIGINAL char exactly once
+    // turns a literal backslash into a pair (never forming a new escape).
+    const SPECIAL = new Set(
+      (BS + ' $' + String.fromCharCode(96) + String.fromCharCode(34) + String.fromCharCode(39) + ';|&<>(){}[]*?!~#')
+        .split('').map((c) => c.charCodeAt(0))
+    );
+    return p.replace(CTRL, '').split('')
+      .map((ch) => (SPECIAL.has(ch.charCodeAt(0)) ? BS + ch : ch)).join('');
+  };
   const onDrop = (e: React.DragEvent) => {
     const files = Array.from(e.dataTransfer?.files ?? []);
     if (files.length === 0) return; // not a file drop — let xterm handle it
     e.preventDefault();
-    const paths = files
-      .map((f) => window.cth.pathForFile(f))
-      .filter(Boolean)
-      // SECURITY: a dropped filename is attacker-controllable; inject it as an
-      // INERT single shell token in the NATIVE backslash-escaped style (what macOS
-      // Terminal/iTerm emit on drag-drop, and the format Claude Code recognizes to
-      // attach a dropped file). (1) Strip ALL control chars first - newline/CR
-      // would be delivered as Enter by writePty and AUTO-SUBMIT the line; ESC would
-      // inject raw terminal escape sequences. (2) Backslash-escape the backslash
-      // itself and every shell metacharacter that could act on Enter (space $ ` " '
-      // ; | & < > ( ) { } [ ] * ? ! ~ #) so the path stays one literal token.
-      // (String.fromCharCode keeps backslashes/control chars out of this source.)
-      .map((p) => {
-        const BS = String.fromCharCode(92);
-        const CTRL = new RegExp('[' + String.fromCharCode(0) + '-' + String.fromCharCode(31) + String.fromCharCode(127) + ']', 'g');
-        // Backslash is FIRST in the set so escaping each ORIGINAL char exactly once
-        // turns a literal backslash into a pair (never forming a new escape).
-        const SPECIAL = new Set(
-          (BS + ' $' + String.fromCharCode(96) + String.fromCharCode(34) + String.fromCharCode(39) + ';|&<>(){}[]*?!~#')
-            .split('').map((c) => c.charCodeAt(0))
-        );
-        return p.replace(CTRL, '').split('')
-          .map((ch) => (SPECIAL.has(ch.charCodeAt(0)) ? BS + ch : ch)).join('');
-      });
-    if (paths.length === 0) return;
-    // Trailing space separates consecutive drops and lets the user keep typing.
-    void window.cth.writePty(ptyId, paths.join(' ') + ' ');
+    const raw = files.map((f) => window.cth.pathForFile(f)).filter(Boolean);
+    if (raw.length === 0) return;
+    // Paths as the agent sees them FIRST (Linux paths for an agent inside WSL),
+    // then escaped: main cannot translate a path once it is shell-escaped.
+    void window.cth.ptyAgentPaths(ptyId, raw).catch(() => raw).then((agentPaths) => {
+      const paths = (agentPaths.length ? agentPaths : raw).map(escapeDroppedPath);
+      // Trailing space separates consecutive drops and lets the user keep typing.
+      void window.cth.writePty(ptyId, paths.join(' ') + ' ');
+    });
   };
 
   const zoom = (delta: number) => setTerminalFontSize(getTerminalFontSize() + delta);

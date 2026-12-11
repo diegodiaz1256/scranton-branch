@@ -20,6 +20,9 @@ import {
 export type HireResult = { ok: true; manifest: HireManifest } | { ok: false; error: string };
 
 function finish(v: HireValidation): HireResult {
+  // A dropped cosmetic field (character/accent) does not block the hire; it is
+  // only worth a line in the log.
+  if (v.warnings?.length) console.warn(`[hire] manifest accepted with warnings: ${v.warnings.join('; ')}`);
   if (v.ok && v.manifest) return { ok: true, manifest: v.manifest };
   return { ok: false, error: `invalid hire manifest: ${v.errors.join('; ')}` };
 }

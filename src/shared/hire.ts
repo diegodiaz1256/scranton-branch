@@ -49,9 +49,11 @@ export interface HireManifest {
   description?: string;
   /** The standing goal/mission text pre-filled into the goal field. */
   goal?: string;
-  /** Office cast sprite id (e.g. 'pam'); unknown values fall back to default. */
+  /** Office cast sprite id (one of HIRE_CHARACTERS, e.g. 'pam'). Cosmetic: an
+   *  unknown or over-long value is dropped with a warning, never a rejection. */
   character?: string;
-  /** Accent color name (e.g. 'mint'); unknown values fall back to default. */
+  /** Accent color name (one of HIRE_ACCENTS, e.g. 'mint'). Cosmetic, like
+   *  `character`: an unknown value is dropped with a warning. */
   accent?: string;
   /** Which CLI the role is designed for. Default: the user's default provider. */
   provider?: HireProvider;
@@ -98,6 +100,9 @@ export interface HireValidation {
   ok: boolean;
   manifest?: HireManifest;
   errors: string[];
+  /** Problems with cosmetic fields (character, accent) that were dropped
+   *  instead of rejecting the manifest. The hire still goes through. */
+  warnings?: string[];
   /** MCP catalog ids present in the manifest's `mcpServers` that are NOT
    *  safe-readonly (write or secret tier). These must be surfaced to the human
    *  for explicit consent before they are enabled — they are NEVER auto-enabled. */
@@ -105,6 +110,33 @@ export interface HireValidation {
 }
 
 const PROVIDERS: readonly string[] = ['claude', 'antigravity', 'codex', 'cursor'];
+
+/** Office cast sprite ids a manifest may name in `character`. Mirrors
+ *  OFFICE_CAST in src/renderer/src/scene/office/cast.ts (locked by a test). */
+export const HIRE_CHARACTERS: readonly string[] = [
+  'michael', 'jim', 'pam', 'dwight', 'kevin', 'angela', 'oscar', 'stanley',
+  'phyllis', 'andy', 'kelly', 'ryan', 'toby', 'creed', 'meredith'
+];
+/** Accent color names a manifest may name in `accent`. */
+export const HIRE_ACCENTS: readonly string[] = ['coral', 'mint', 'sky', 'lemon', 'lilac', 'peach'];
+
+/** Field length limits, in characters after trimming. Exported so the hire
+ *  protocol doc quotes the same numbers the validator enforces. */
+export const HIRE_LIMITS = {
+  name: 40,
+  description: 200,
+  goal: 4000,
+  model: 80,
+  author: 80,
+  homepage: 300,
+  cwd: 1024,
+  sessionId: 128,
+  commandFlags: 16,
+  capabilities: 12,
+  capabilityLength: 40,
+  skills: 8,
+  mcpServers: 8
+} as const;
 const MAX_BYTES = 64 * 1024;
 
 /** An absolute folder: `/x`, `~/x`, `C:\x` or `C:/x`, or a UNC `\\host\share`. */
@@ -184,6 +216,18 @@ function capped(v: unknown, max: number, field: string, errors: string[], requir
   return t || undefined;
 }
 
+/** A cosmetic enum field (character, accent): the lower-cased value when it is
+ *  one of `allowed`, otherwise undefined plus a warning naming the valid ids. */
+function cosmetic(v: unknown, field: string, allowed: readonly string[], warnings: string[]): string | undefined {
+  if (v === undefined || v === null) return undefined;
+  const t = str(v) ? v.trim().toLowerCase() : '';
+  if (str(v) && !t) return undefined;
+  if (allowed.includes(t)) return t;
+  const shown = str(v) ? JSON.stringify(v.trim().slice(0, 40)) : typeof v;
+  warnings.push(`"${field}" ${shown} is not one of ${allowed.join(', ')}; ignored (the default is used)`);
+  return undefined;
+}
+
 /** Validate an untrusted parsed JSON value into a HireManifest. Pure; no I/O. */
 export function validateHireManifest(raw: unknown): HireValidation {
   const errors: string[] = [];
@@ -196,17 +240,21 @@ export function validateHireManifest(raw: unknown): HireValidation {
     return { ok: false, errors: [`unsupported spec "${String(o.spec)}" (expected "${HIRE_SPEC_V1}")`] };
   }
 
-  const name = capped(o.name, 40, 'name', errors, true);
-  const description = capped(o.description, 200, 'description', errors);
-  const goal = capped(o.goal, 4000, 'goal', errors);
-  const character = capped(o.character, 24, 'character', errors)?.toLowerCase();
-  const accent = capped(o.accent, 24, 'accent', errors)?.toLowerCase();
-  const model = capped(o.model, 80, 'model', errors);
+  const name = capped(o.name, HIRE_LIMITS.name, 'name', errors, true);
+  const description = capped(o.description, HIRE_LIMITS.description, 'description', errors);
+  const goal = capped(o.goal, HIRE_LIMITS.goal, 'goal', errors);
+  // Cosmetic fields: a bad avatar or color must not cost the whole hire (the
+  // review form falls back to the default character/accent anyway). Drop the
+  // value and say so instead of rejecting the manifest.
+  const warnings: string[] = [];
+  const character = cosmetic(o.character, 'character', HIRE_CHARACTERS, warnings);
+  const accent = cosmetic(o.accent, 'accent', HIRE_ACCENTS, warnings);
+  const model = capped(o.model, HIRE_LIMITS.model, 'model', errors);
   if (model !== undefined && !MODEL_RE.test(model)) {
     errors.push('"model" contains disallowed characters (it goes onto the spawn command line; letters, digits, spaces and . _ - ( ) [ ] / : @ + only)');
   }
-  const author = capped(o.author, 80, 'author', errors);
-  const homepage = capped(o.homepage, 300, 'homepage', errors);
+  const author = capped(o.author, HIRE_LIMITS.author, 'author', errors);
+  const homepage = capped(o.homepage, HIRE_LIMITS.homepage, 'homepage', errors);
 
   let provider: HireProvider | undefined;
   if (o.provider !== undefined) {
@@ -283,11 +331,11 @@ export function validateHireManifest(raw: unknown): HireValidation {
     else errors.push('"tokenCap" must be 0 (no cap) or a positive integer (max 1e10)');
   }
 
-  const cwd = capped(o.cwd, 1024, 'cwd', errors);
+  const cwd = capped(o.cwd, HIRE_LIMITS.cwd, 'cwd', errors);
   if (cwd !== undefined && (!ABS_DIR_RE.test(cwd) || cwd.includes('\0'))) {
     errors.push('"cwd" must be an absolute folder path (e.g. /home/me/project or C:\\code\\project)');
   }
-  const sessionId = capped(o.sessionId, 128, 'sessionId', errors);
+  const sessionId = capped(o.sessionId, HIRE_LIMITS.sessionId, 'sessionId', errors);
   if (sessionId !== undefined && !SESSION_ID_RE.test(sessionId)) {
     errors.push('"sessionId" must be a session id (letters, digits, - and _ only)');
   }
@@ -337,12 +385,33 @@ export function validateHireManifest(raw: unknown): HireValidation {
 
   if (homepage && !homepage.startsWith('https://')) errors.push('"homepage" must be https');
 
-  if (errors.length > 0 || !name) return { ok: false, errors };
+  if (errors.length > 0 || !name) return { ok: false, errors, ...(warnings.length ? { warnings } : {}) };
   return {
     ok: true,
     errors: [],
+    ...(warnings.length ? { warnings } : {}),
     consentRequired: consentRequired.length > 0 ? consentRequired : undefined,
     manifest: { spec: HIRE_SPEC_V1, name, description, goal, character, accent, provider, model, commandFlags, capabilities, isolate, tokenCap, cwd, sessionId, author, homepage, skills, mcpServers }
+  };
+}
+
+/** A new hive id for an agent hired under `name`: its slug plus a base-36 time. */
+export function hireAgentId(name: string, now: number = Date.now()): string {
+  return `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${now.toString(36)}`;
+}
+
+/** One id per hire under review. The Add-Agent form asks for an id on every
+ *  Spawn click; a click after a start that only timed out (still running in
+ *  main) used to mint a second id and hire the same agent twice. With the same
+ *  `key` (the reviewed manifest, or one constant for a hand-filled form) the
+ *  same id comes back, so a retry collides with the first start instead. A new
+ *  key mints a new id. */
+export function hireIdMemo(gen: (name: string) => string = (n) => hireAgentId(n)): (key: unknown, name: string) => string {
+  let last: { key: unknown; id: string } | undefined;
+  return (key, name) => {
+    if (last && last.key === key) return last.id;
+    last = { key, id: gen(name) };
+    return last.id;
   };
 }
 
